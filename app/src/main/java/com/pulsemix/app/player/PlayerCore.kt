@@ -317,6 +317,25 @@ object PlayerCore {
     val currentIndex = MutableStateFlow(-1)
     val isPlaying = MutableStateFlow(false)
     val progress = MutableStateFlow(0f)
+
+    // Position réelle du passage DJ (notification) : dernière mesure du
+    // moteur + temps écoulé depuis, pour une barre qui avance sans à-coups
+    @Volatile private var djPosMs = 0L
+    @Volatile private var djDurMs = 0L
+    @Volatile private var djPosAt = 0L
+
+    /** Durée d'écoute du passage DJ en cours (ms), 0 si inconnue. */
+    fun djDurationMs(): Long = djDurMs
+
+    /** Position d'écoute du passage DJ en cours (ms), extrapolée. */
+    fun djPositionMs(): Long {
+        val d = djDurMs
+        if (d <= 0L) return 0L
+        val extra = if (isPlaying.value)
+            android.os.SystemClock.elapsedRealtime() - djPosAt else 0L
+        // Extrapolation bornée : jamais plus d'un relevé d'avance
+        return (djPosMs + extra.coerceIn(0L, 1_500L)).coerceIn(0L, d)
+    }
     val shuffle = MutableStateFlow(false)
     val planName = MutableStateFlow<String?>(null)
     val phaseNames = MutableStateFlow<List<String>>(emptyList())
@@ -505,6 +524,9 @@ object PlayerCore {
 
         mixer = DjMixer(appContext, object : DjMixer.Listener {
             override fun onTrackChanged(track: Track, phaseIndex: Int) {
+                djPosMs = 0L
+                djPosAt = android.os.SystemClock.elapsedRealtime()
+                djDurMs = 0L
                 // Annonce d'un set déjà arrêté (elle voyage ~1 s en différé) :
                 // ne pas écraser l'état d'un autre mode lancé entre-temps.
                 if (mode.value != PlayerMode.DJ || !mixer.isRunning) return
@@ -555,6 +577,12 @@ object PlayerCore {
 
             override fun onProgress(p: Float) {
                 progress.value = p
+            }
+
+            override fun onProgressMs(posMs: Long, durMs: Long) {
+                djPosMs = posMs
+                djDurMs = durMs
+                djPosAt = android.os.SystemClock.elapsedRealtime()
             }
 
             override fun onSetEnding(remainingMs: Long) {

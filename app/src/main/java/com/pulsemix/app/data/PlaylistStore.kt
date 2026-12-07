@@ -56,6 +56,24 @@ object PlaylistStore {
         persist()
     }
 
+    /** Remplace le contenu d'une playlist SANS la déplacer dans la liste
+     *  (édition depuis son écran). Vide : elle est conservée, vide. */
+    fun replace(name: String, uris: List<String>) {
+        val list = _playlists.value
+        if (list.none { it.name == name }) return
+        _playlists.value = list.map { if (it.name == name) it.copy(uris = uris) else it }
+        persist()
+    }
+
+    /** Renomme une playlist (à sa place). Faux si le nom est pris. */
+    fun rename(old: String, new: String): Boolean {
+        val list = _playlists.value
+        if (new.isBlank() || list.any { it.name == new }) return false
+        _playlists.value = list.map { if (it.name == old) it.copy(name = new) else it }
+        persist()
+        return true
+    }
+
     fun delete(name: String) {
         _playlists.value = _playlists.value.filter { it.name != name }
         persist()

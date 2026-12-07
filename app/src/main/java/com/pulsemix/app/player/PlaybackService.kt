@@ -207,10 +207,20 @@ class PlaybackService : MediaSessionService() {
             // la barre de progression de la notification affichait 0:00-0:00
             // en frétillant. On rapporte à la place la progression réelle du
             // passage DJ en cours (position dans le meilleur passage).
+            // Durée et position d'ÉCOUTE réelles, extrapolées en temps réel
+            // (PlayerCore.djPositionMs) : l'ancienne position, recalculée à
+            // partir d'une progression rafraîchie toutes les ~0,7 s et d'une
+            // durée qui n'était pas celle du passage joué, faisait reculer
+            // puis bondir la barre de la notification — elle tremblotait.
             private fun djDurationMs(): Long? =
                 if (PlayerCore.mode.value == PlayerMode.DJ)
-                    PlayerCore.currentTrack.value?.segmentMs?.coerceAtLeast(1L)
+                    PlayerCore.djDurationMs().takeIf { it > 0L }
+                        ?: PlayerCore.currentTrack.value?.segmentMs?.coerceAtLeast(1L)
                 else null
+
+            private fun djPos(d: Long): Long =
+                if (PlayerCore.djDurationMs() > 0L) PlayerCore.djPositionMs()
+                else (PlayerCore.progress.value * d).toLong().coerceIn(0L, d)
 
             override fun getDuration(): Long =
                 djDurationMs() ?: super.getDuration()
@@ -219,14 +229,10 @@ class PlaybackService : MediaSessionService() {
                 djDurationMs() ?: super.getContentDuration()
 
             override fun getCurrentPosition(): Long =
-                djDurationMs()?.let {
-                    (PlayerCore.progress.value * it).toLong().coerceIn(0L, it)
-                } ?: super.getCurrentPosition()
+                djDurationMs()?.let { djPos(it) } ?: super.getCurrentPosition()
 
             override fun getContentPosition(): Long =
-                djDurationMs()?.let {
-                    (PlayerCore.progress.value * it).toLong().coerceIn(0L, it)
-                } ?: super.getContentPosition()
+                djDurationMs()?.let { djPos(it) } ?: super.getContentPosition()
 
             override fun getBufferedPosition(): Long =
                 djDurationMs() ?: super.getBufferedPosition()

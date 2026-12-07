@@ -539,6 +539,13 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     fun mergePlaylists(name: String, list: List<com.pulsemix.app.data.Playlist>) =
         com.pulsemix.app.data.PlaylistStore.save(name, list.flatMap { it.uris }.distinct())
 
+    /** Nouveau contenu d'une playlist (retraits, réordonnancement). */
+    fun setPlaylistUris(name: String, uris: List<String>) =
+        com.pulsemix.app.data.PlaylistStore.replace(name, uris)
+
+    fun renamePlaylist(old: String, new: String): Boolean =
+        com.pulsemix.app.data.PlaylistStore.rename(old, new)
+
     fun deletePlaylists(names: Collection<String>) {
         for (n in names) com.pulsemix.app.data.PlaylistStore.delete(n)
     }
@@ -595,8 +602,8 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         com.pulsemix.app.data.PlaylistStore.save(name, queue.value.map { it.uri })
 
     /** Lit une liste arbitraire (résultat de recherche) comme file de lecture. */
-    fun playTracks(list: List<Track>) {
-        if (list.isNotEmpty()) PlayerCore.playNormal(list, 0)
+    fun playTracks(list: List<Track>, startIndex: Int = 0) {
+        if (list.isNotEmpty()) PlayerCore.playNormal(list, startIndex.coerceIn(0, list.size - 1))
     }
 
     /** Sauvegarde une liste arbitraire comme playlist (interface, sans fichier). */

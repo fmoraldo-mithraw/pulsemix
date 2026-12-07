@@ -94,6 +94,12 @@ fun SubHeader(title: String, onBack: () -> Unit) {
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun PlaylistsScreen(vm: PlayerViewModel, onBack: () -> Unit) {
+    // Playlist ouverte (écran de son contenu)
+    var openName by remember { mutableStateOf<String?>(null) }
+    openName?.let { n ->
+        PlaylistDetailScreen(vm, n, onBack = { openName = null })
+        return
+    }
     // Sélection multiple (appui long) : noms des playlists cochées
     var selected by remember { mutableStateOf(setOf<String>()) }
     var confirmBatchDelete by remember { mutableStateOf(false) }
@@ -219,7 +225,7 @@ fun PlaylistsScreen(vm: PlayerViewModel, onBack: () -> Unit) {
             )
         } else {
             Text(
-                "Appuie sur une playlist pour la charger comme file de lecture ; " +
+                "Appuie sur une playlist pour voir ses morceaux, ▶ pour la lire ; " +
                     "appui long pour en sélectionner plusieurs.",
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f)
@@ -286,11 +292,7 @@ fun PlaylistsScreen(vm: PlayerViewModel, onBack: () -> Unit) {
                                 else androidx.compose.ui.graphics.Color.Transparent
                             )
                             .combinedClickable(onLongClick = toggle) {
-                                if (selecting) toggle()
-                                else {
-                                    vm.playPlaylist(pl)
-                                    onBack()
-                                }
+                                if (selecting) toggle() else openName = pl.name
                             }
                             .padding(vertical = 4.dp),
                         verticalAlignment = Alignment.CenterVertically

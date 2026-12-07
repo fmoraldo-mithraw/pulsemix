@@ -41,6 +41,9 @@ class DjMixer(private val context: Context, private val listener: Listener) {
     interface Listener {
         fun onTrackChanged(track: Track, phaseIndex: Int)
         fun onProgress(progress: Float)
+        /** Position et durée RÉELLES (ms d'écoute) du passage en cours,
+         *  pour la barre de la notification. */
+        fun onProgressMs(posMs: Long, durMs: Long) {}
         /** @param natural true si le set est allé à son terme. */
         fun onStopped(natural: Boolean)
         /** Session audio du moteur DJ (pour y attacher l'égaliseur). */
@@ -124,6 +127,8 @@ class DjMixer(private val context: Context, private val listener: Listener) {
         // 3 s d'avance et un seul chunk décodé ne suffisaient pas — le
         // deck entrant abordait le fondu sans réserve.
         const val PREOPEN_LEAD_S = 8L
+        /** Matière décodée au-delà de la fin logique d'un passage (ms). */
+        const val DECODE_TAIL_MS = 16_000L
         const val PREBUFFER_FRAMES = 88_200 // ~2 s à 44,1 kHz
         const val PREBUFFER_DEADLINE_MS = 3_000L
         // Même réserve pour un deck ouvert sur un GESTE (seek, suivant),
@@ -167,6 +172,10 @@ class DjMixer(private val context: Context, private val listener: Listener) {
         // se résorbe en ~7 s, sous le seuil où l'oreille suit la dérive).
         const val SETTLE_FRAMES: Long = 4L * 44_100L
         const val NATURAL_STEP = 0.0005f
+        /** Vitesse du glissement du sortant vers sa part du calage, avant
+         *  la transition : 0,3 %/s (≈ 0,05 demi-ton/s), inaudible. */
+        const val PRE_GLIDE_PER_S = 0.003
+        val PRE_GLIDE_STEP = (PRE_GLIDE_PER_S * BLOCK_FRAMES / OUT_SR).toFloat()
 
         /** Durée d'une coupe franche (double appui) : 80 ms, assez pour ne
          *  pas claquer, assez court pour être une coupe. */
@@ -1806,7 +1815,11 @@ class DjMixer(private val context: Context, private val listener: Listener) {
                 ((startMs - anchor).toFloat() / (end - anchor))
                     .coerceIn(0f, 0.98f)
             else 0f
-            decodeEndMs = min(logicalEndMs + 2_000, track.durationMs)
+            // Au-delà de la fin logique, la musique CONTINUE sous le fondu
+            // de sortie (16 s de marge : une boucle de 8 temps à 60 BPM et
+            // le débord du fondu). La boucle de sortie ne sert plus qu'en
+            // vraie fin de fichier.
+            decodeEndMs = min(logicalEndMs + DECODE_TAIL_MS, track.durationMs)
 
             thread(name = "DjDeck-${track.title.take(12)}") {
                 // Les décodeurs nourrissent les decks : sous-priorisés, la
@@ -1979,8 +1992,12 @@ class DjMixer(private val context: Context, private val listener: Listener) {
                     framesOut++
                     continue
                 }
-                // Fin du passage fort : basculer sur la boucle
-                if (framesOut >= totalOutFrames && startLoop()) continue
+                // Fin du passage fort : le morceau continue naturellement
+                // (décodé jusqu'à decodeEndMs). Rejouer les 8 derniers temps
+                // en boucle s'entendait comme un saut en arrière quelques
+                // secondes avant l'arrivée de l'entrant (journal 16 :
+                // boucle de 0,4 à 2,3 s sur chaque jonction). La boucle ne
+                // prend le relais qu'à court de matière (fin de fichier).
                 while (srcPos >= 1.0) {
                     if (!pullSrcFrame()) {
                         if (!startLoop()) {
@@ -2499,10 +2516,9 @@ class DjMixer(private val context: Context, private val listener: Listener) {
                     if (manualRamp) {
                         a.nudgeTowardNatural(0.005f, framesGlobal, target)
                     } else if (pre != null) {
-                        // Glissement vers sa part du calage : ~2 %/s, assez
-                        // lent pour ne pas s'entendre, assez vite pour être
-                        // en place avant que le fondu soit programmé.
-                        a.nudgeTowardNatural(2f * NATURAL_STEP, framesGlobal, target)
+                        // Glissement vers sa part du calage : 0,3 %/s, lancé
+                        // assez tôt pour être en place avant le fondu.
+                        a.nudgeTowardNatural(PRE_GLIDE_STEP, framesGlobal, target)
                     } else if (framesGlobal > fadeEndF + SETTLE_FRAMES) {
                         a.nudgeTowardNatural(NATURAL_STEP, framesGlobal, target)
                     }
@@ -2712,8 +2728,16 @@ class DjMixer(private val context: Context, private val listener: Listener) {
                         // est bien avant que le fondu soit programmé.
                         val remain = a.remainingOut
                         if (!jumping) {
+                            // Glissement LENT (PRE_GLIDE_PER_S) : il démarre
+                            // assez tôt pour être fini à l'ouverture du deck.
+                            // À ~2 %/s, il s'entendait comme une petite
+                            // saccade de hauteur quelques secondes avant
+                            // chaque transition.
+                            val gap = abs(rateA0 * manual - a.curRate)
+                            val glideF = ((gap / PRE_GLIDE_PER_S + 2.0) * OUT_SR).toLong()
                             a.pretargetRate = if (
-                                remain <= fadeF + (PREOPEN_LEAD_S + 4L) * OUT_SR
+                                remain <= fadeF + PREOPEN_LEAD_S * OUT_SR +
+                                    max(4L * OUT_SR, glideF)
                             ) rateA0 else null
                         }
                         // Avance d'ouverture : le deck entrant doit être
@@ -3716,7 +3740,16 @@ class DjMixer(private val context: Context, private val listener: Listener) {
                     // Lue sur le passage entier, pas seulement sur ce qu'il
                     // reste à jouer (cf. Deck.progressFrom)
                     val p = a.progressFrom + (1f - a.progressFrom) * played
-                    ui.post { listener.onProgress(p.coerceIn(0f, 1f)) }
+                    // Durée d'écoute du passage entier (la part déjà
+                    // sautée comprise), position qui avance en temps réel
+                    val restMs = total * 1000L / OUT_SR
+                    val durMs = if (a.progressFrom < 0.99f)
+                        (restMs / (1f - a.progressFrom)).toLong() else restMs
+                    val posMs = (durMs - restMs) + a.framesOut * 1000L / OUT_SR
+                    ui.post {
+                        listener.onProgress(p.coerceIn(0f, 1f))
+                        listener.onProgressMs(posMs.coerceIn(0L, durMs), durMs)
+                    }
                 }
             }
         } catch (e: Exception) {
