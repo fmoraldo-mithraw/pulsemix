@@ -455,12 +455,27 @@ private fun AlarmCard(
                 Column {
                     Spacer(Modifier.height(12.dp))
                     var label by remember(alarm.id) { mutableStateOf(alarm.label) }
+                    // Enregistré 600 ms après la dernière frappe : chaque
+                    // lettre ré-armait l'alarme (requête à l'agenda comprise)
+                    // et faisait ramer la saisie.
+                    val latestAlarm by androidx.compose.runtime.rememberUpdatedState(alarm)
+                    val latestLabel by androidx.compose.runtime.rememberUpdatedState(label)
+                    LaunchedEffect(label) {
+                        if (label == latestAlarm.label) return@LaunchedEffect
+                        delay(600L)
+                        onUpdate(latestAlarm.copy(label = label))
+                    }
+                    // Carte repliée avant les 600 ms : la saisie n'est pas perdue
+                    DisposableEffect(Unit) {
+                        onDispose {
+                            if (latestLabel != latestAlarm.label) {
+                                onUpdate(latestAlarm.copy(label = latestLabel))
+                            }
+                        }
+                    }
                     OutlinedTextField(
                         value = label,
-                        onValueChange = {
-                            label = it
-                            onUpdate(alarm.copy(label = it))
-                        },
+                        onValueChange = { label = it },
                         label = { Text("Nom (facultatif)") },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()

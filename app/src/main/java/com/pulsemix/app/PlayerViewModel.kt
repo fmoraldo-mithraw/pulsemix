@@ -131,6 +131,20 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
 
     fun removeFolder(uri: String) {
         store.removeFolder(uri)
+        // Accès au dossier rendu au système : il n'est plus utilisé
+        try {
+            getApplication<Application>().contentResolver.releasePersistableUriPermission(
+                Uri.parse(uri),
+                android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                    android.content.Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+            )
+        } catch (_: Exception) {
+        }
+        // Dernier dossier retiré : le scan (qui purge les morceaux hors
+        // dossiers) ne tourne pas sans dossier — ses morceaux restaient
+        // tous dans la bibliothèque. Re-choisir le dossier restaure les
+        // analyses depuis sa sauvegarde.
+        if (store.folders.value.isEmpty()) store.retainOnly(emptySet())
         viewModelScope.launch(Dispatchers.IO) { store.save() }
         rescan()
     }
@@ -493,9 +507,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** Programme les morceaux juste après celui en cours, dans l'ordre. */
-    fun playNext(list: List<Track>) {
-        for (t in list.asReversed()) PlayerCore.playNext(t)
-    }
+    fun playNext(list: List<Track>) = PlayerCore.playNext(list)
 
     /** Ajoute des morceaux à la fin d'une playlist (créée au besoin),
      *  sans doublon. */
@@ -504,7 +516,13 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
             .firstOrNull { it.name == name }?.uris.orEmpty()
         val seen = existing.toHashSet()
         val added = list.map { it.uri }.filter { seen.add(it) }
-        com.pulsemix.app.data.PlaylistStore.save(name, existing + added)
+        // Playlist existante : complétée SUR PLACE (save la renvoyait en bas
+        // de la liste)
+        if (com.pulsemix.app.data.PlaylistStore.playlists.value.any { it.name == name }) {
+            com.pulsemix.app.data.PlaylistStore.replace(name, existing + added)
+        } else {
+            com.pulsemix.app.data.PlaylistStore.save(name, existing + added)
+        }
     }
 
     /** Supprime définitivement plusieurs morceaux (disque + bibliothèque). */
@@ -543,12 +561,22 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     fun setPlaylistUris(name: String, uris: List<String>) =
         com.pulsemix.app.data.PlaylistStore.replace(name, uris)
 
-    fun renamePlaylist(old: String, new: String): Boolean =
-        com.pulsemix.app.data.PlaylistStore.rename(old, new)
-
-    fun deletePlaylists(names: Collection<String>) {
-        for (n in names) com.pulsemix.app.data.PlaylistStore.delete(n)
+    /** Renomme une playlist ; les réveils (et l'agenda) qui la jouaient
+     *  suivent le nouveau nom — sinon ils retombaient en aléatoire. */
+    fun renamePlaylist(old: String, new: String): Boolean {
+        val ok = com.pulsemix.app.data.PlaylistStore.rename(old, new)
+        if (ok) alarmClock.renamePlaylistSource(getApplication(), old, new)
+        return ok
     }
+
+    fun deletePlaylists(names: Collection<String>) =
+        com.pulsemix.app.data.PlaylistStore.deleteAll(names)
+
+    /** Export M3U de plusieurs playlists, avec un seul bilan. */
+    fun exportPlaylists(list: List<com.pulsemix.app.data.Playlist>) =
+        com.pulsemix.app.data.PlaylistStore.exportM3uAll(
+            getApplication(), list, tracks.value.associate { it.uri to it.title }
+        )
     fun playQueueItem(index: Int) = PlayerCore.playQueueItem(index)
     fun moveQueueItem(from: Int, to: Int) = PlayerCore.moveQueueItem(from, to)
 
@@ -789,50 +817,66 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     fun manualTagPrefill(track: Track): Pair<String, String> =
         com.pulsemix.app.library.TagFixer.prefill(track)
 
+    /** Recherche en cours (une à la fois) et sa génération : un dialogue
+     *  fermé puis rouvert sur un AUTRE morceau ne doit ni recevoir les
+     *  résultats de l'ancienne recherche (ils s'appliquaient au mauvais
+     *  morceau), ni rester bloqué sur « recherche en cours ». */
+    private var manualTagJob: kotlinx.coroutines.Job? = null
+    @Volatile private var manualTagGen = 0
+
+    private fun runManualTag(
+        block: suspend () -> List<com.pulsemix.app.library.TagFixer.Candidate>,
+        emptyMessage: () -> String
+    ) {
+        if (manualTagSearching.value) return
+        val g = ++manualTagGen
+        manualTagSearching.value = true
+        manualTagError.value = null
+        manualTagResults.value = emptyList()
+        manualTagJob = viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val res = block()
+                if (g != manualTagGen) return@launch
+                manualTagResults.value = res
+                if (res.isEmpty()) manualTagError.value = emptyMessage()
+            } finally {
+                if (g == manualTagGen) manualTagSearching.value = false
+            }
+        }
+    }
+
     /** Recherche MusicBrainz avec les infos saisies par l'utilisateur. */
     fun manualTagSearch(title: String, artist: String) {
-        if (title.isBlank() || manualTagSearching.value) return
-        viewModelScope.launch(Dispatchers.IO) {
-            manualTagSearching.value = true
-            manualTagError.value = null
-            manualTagResults.value = emptyList()
-            val res = com.pulsemix.app.library.TagFixer.searchCandidates(title, artist)
-            manualTagResults.value = res
-            if (res.isEmpty()) {
-                manualTagError.value =
-                    com.pulsemix.app.library.TagFixer.lastError.value
-                        ?: "Aucun résultat. Essaie d'autres mots (sans remix, " +
-                        "feat., etc.)."
-            }
-            manualTagSearching.value = false
+        if (title.isBlank()) return
+        runManualTag({
+            com.pulsemix.app.library.TagFixer.searchCandidates(title, artist)
+        }) {
+            com.pulsemix.app.library.TagFixer.lastError.value
+                ?: "Aucun résultat. Essaie d'autres mots (sans remix, " +
+                "feat., etc.)."
         }
     }
 
     fun resetManualTagSearch() {
+        manualTagGen++
+        manualTagJob?.cancel()
+        manualTagJob = null
+        manualTagSearching.value = false
         manualTagResults.value = emptyList()
         manualTagError.value = null
     }
 
     /** Identification par empreinte sonore (AcoustID) du morceau. */
     fun manualTagIdentify(track: Track) {
-        if (manualTagSearching.value) return
-        viewModelScope.launch(Dispatchers.IO) {
-            manualTagSearching.value = true
-            manualTagError.value = null
-            manualTagResults.value = emptyList()
-            val res =
-                com.pulsemix.app.library.TagFixer.searchCandidatesBySound(track)
-            manualTagResults.value = res
-            if (res.isEmpty()) {
-                // Dire précisément ce qui a manqué : empreinte inconnue,
-                // clé refusée, quota, ou reconnue sans titre rattaché.
-                manualTagError.value =
-                    com.pulsemix.app.library.TagFixer.lastError.value
-                        ?: com.pulsemix.app.library.AcoustId.lastFailureExplanation()
-                        ?: "Aucune correspondance sonore : ce morceau n'est " +
-                        "sans doute pas dans la base AcoustID."
-            }
-            manualTagSearching.value = false
+        runManualTag({
+            com.pulsemix.app.library.TagFixer.searchCandidatesBySound(track)
+        }) {
+            // Dire précisément ce qui a manqué : empreinte inconnue,
+            // clé refusée, quota, ou reconnue sans titre rattaché.
+            com.pulsemix.app.library.TagFixer.lastError.value
+                ?: com.pulsemix.app.library.AcoustId.lastFailureExplanation()
+                ?: "Aucune correspondance sonore : ce morceau n'est " +
+                "sans doute pas dans la base AcoustID."
         }
     }
 

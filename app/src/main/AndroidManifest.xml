@@ -119,6 +119,7 @@
         <activity
             android:name=".player.VoiceAlarmActivity"
             android:exported="true"
+            android:permission="com.android.alarm.permission.SET_ALARM"
             android:excludeFromRecents="true"
             android:noHistory="true"
             android:taskAffinity=""
@@ -143,6 +144,22 @@
              l'exporter laisserait une autre appli déclencher le réveil. -->
         <receiver
             android:name=".player.AlarmReceiver"
+            android:exported="false" />
+
+        <!-- Réveil avant le premier déverrouillage (redémarrage de nuit) :
+             ré-arme la sonnerie recopiée dans le stockage appareil, et
+             sonne avec l'alarme du système (player/LockedBoot.kt). -->
+        <receiver
+            android:name=".player.LockedBootReceiver"
+            android:directBootAware="true"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.LOCKED_BOOT_COMPLETED" />
+            </intent-filter>
+        </receiver>
+        <receiver
+            android:name=".player.LockedAlarmReceiver"
+            android:directBootAware="true"
             android:exported="false" />
 
         <!-- Ré-armement après redémarrage : celui-ci doit être exporté pour

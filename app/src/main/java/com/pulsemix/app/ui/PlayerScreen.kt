@@ -810,8 +810,10 @@ fun PlayerScreen(
         // Sélection multiple (appui long) : rangs dans la file
         var qSelected by remember { mutableStateOf(setOf<Int>()) }
         var qAddTo by remember { mutableStateOf(false) }
-        // La file a changé (morceau retiré, ajouté) : on repart à zéro
-        LaunchedEffect(queue) { qSelected = qSelected.filter { it in queue.indices }.toSet() }
+        // La file a changé (morceau retiré, ajouté, mix enchaîné, réveil) :
+        // la sélection repart de zéro — des rangs gardés désigneraient
+        // d'autres morceaux, et « Retirer » viserait les mauvais.
+        LaunchedEffect(queue) { qSelected = emptySet() }
         if (confirmClear) {
             ConfirmBatchDialog(
                 title = "Vider la file ?",

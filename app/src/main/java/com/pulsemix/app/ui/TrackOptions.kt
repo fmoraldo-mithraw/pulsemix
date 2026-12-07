@@ -171,10 +171,14 @@ fun TrackOptionsDialogs(
                     Spacer(Modifier.height(8.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         OutlinedButton(onClick = {
-                            bpmText.toFloatOrNull()?.let { bpmText = "%.1f".format(it / 2) }
+                            // Point décimal quelle que soit la langue : « 64,0 »
+                            // (format français) n'était plus relu ensuite
+                            bpmText.replace(',', '.').toFloatOrNull()
+                                ?.let { bpmText = "%.1f".format(java.util.Locale.ROOT, it / 2) }
                         }) { Text("÷2") }
                         OutlinedButton(onClick = {
-                            bpmText.toFloatOrNull()?.let { bpmText = "%.1f".format(it * 2) }
+                            bpmText.replace(',', '.').toFloatOrNull()
+                                ?.let { bpmText = "%.1f".format(java.util.Locale.ROOT, it * 2) }
                         }) { Text("×2") }
                         Button(onClick = {
                             val now = System.currentTimeMillis()
@@ -184,7 +188,7 @@ fun TrackOptionsDialogs(
                                 val recent = taps.takeLast(9)
                                 val avg = (recent.last() - recent.first()).toFloat() /
                                     (recent.size - 1)
-                                if (avg > 0) bpmText = "%.1f".format(60_000f / avg)
+                                if (avg > 0) bpmText = "%.1f".format(java.util.Locale.ROOT, 60_000f / avg)
                             }
                         }) { Text("Tap tempo") }
                     }

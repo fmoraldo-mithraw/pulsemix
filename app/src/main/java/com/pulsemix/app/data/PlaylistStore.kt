@@ -6,7 +6,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -26,22 +29,47 @@ object PlaylistStore {
     private var file: File? = null
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
+    /** Une seule écriture à la fois, et toujours de l'état LE PLUS RÉCENT :
+     *  des écritures parallèles (suppression multiple, glisser pour
+     *  réordonner) pouvaient finir dans le désordre — une vieille version
+     *  gagnait, les playlists supprimées revenaient au redémarrage. */
+    private val writeLock = Mutex()
+
+    private fun parse(text: String): List<Playlist> {
+        val arr = JSONArray(text)
+        val list = ArrayList<Playlist>()
+        for (i in 0 until arr.length()) {
+            val o = arr.getJSONObject(i)
+            val uris = ArrayList<String>()
+            val ua = o.optJSONArray("uris") ?: JSONArray()
+            for (j in 0 until ua.length()) uris.add(ua.getString(j))
+            list.add(Playlist(o.getString("name"), uris))
+        }
+        return list
+    }
+
     fun init(context: Context) {
         val f = File(context.filesDir, "playlists.json")
         file = f
         scope.launch {
             try {
-                if (!f.exists()) return@launch
-                val arr = JSONArray(f.readText())
-                val list = ArrayList<Playlist>()
-                for (i in 0 until arr.length()) {
-                    val o = arr.getJSONObject(i)
-                    val uris = ArrayList<String>()
-                    val ua = o.optJSONArray("uris") ?: JSONArray()
-                    for (j in 0 until ua.length()) uris.add(ua.getString(j))
-                    list.add(Playlist(o.getString("name"), uris))
+                // Fichier coupé en deux (processus tué en pleine écriture) :
+                // la version précédente (.bak) prend le relais au lieu de
+                // tout perdre.
+                val text = SafeFile.readWithFallback(f, File(f.path + ".bak")) {
+                    try {
+                        parse(it)
+                        true
+                    } catch (_: Exception) {
+                        false
+                    }
                 }
-                _playlists.value = list
+                if (text != null) {
+                    val disk = parse(text)
+                    // Créées avant la fin du chargement : gardées, pas écrasées
+                    val early = _playlists.value
+                    _playlists.value = disk.filter { d -> early.none { it.name == d.name } } + early
+                }
             } catch (_: Exception) {
             } finally {
                 loaded.value = true
@@ -80,19 +108,79 @@ object PlaylistStore {
     }
 
     private fun persist() {
-        val snapshot = _playlists.value
         scope.launch {
-            try {
-                val arr = JSONArray()
-                for (p in snapshot) {
-                    val o = JSONObject()
-                    o.put("name", p.name)
-                    o.put("uris", JSONArray(p.uris))
-                    arr.put(o)
+            // Jamais avant le chargement : on écraserait le fichier avec la
+            // seule playlist créée entre-temps.
+            loaded.first { it }
+            writeLock.withLock {
+                try {
+                    val f = file ?: return@withLock
+                    val arr = JSONArray()
+                    for (p in _playlists.value) {
+                        val o = JSONObject()
+                        o.put("name", p.name)
+                        o.put("uris", JSONArray(p.uris))
+                        arr.put(o)
+                    }
+                    // Écriture atomique : jamais de fichier à moitié écrit
+                    SafeFile.writeAtomic(
+                        f, File(f.path + ".tmp"), File(f.path + ".bak"),
+                        arr.toString().toByteArray()
+                    )
+                } catch (_: Exception) {
                 }
-                file?.writeText(arr.toString())
-            } catch (_: Exception) {
             }
+        }
+    }
+
+    /** Supprime plusieurs playlists en UNE écriture. */
+    fun deleteAll(names: Collection<String>) {
+        val set = names.toSet()
+        _playlists.value = _playlists.value.filter { it.name !in set }
+        persist()
+    }
+
+    /** Nom de fichier d'export : lettres (accents compris), chiffres,
+     *  espaces ; un nom retouché reçoit une empreinte, pour que « Chill ☀ »
+     *  et « Chill ❄ » ne s'écrasent pas. */
+    private fun exportName(name: String): String {
+        val safe = name.replace(Regex("[^\\p{L}\\p{N} _-]"), "_").trim().ifBlank { "playlist" }
+        return if (safe == name) safe
+        else safe + "-" + Integer.toHexString(name.hashCode()).takeLast(6)
+    }
+
+    private fun writeM3u(dir: File, playlist: Playlist, titles: Map<String, String>): File {
+        val out = File(dir, exportName(playlist.name) + ".m3u8")
+        out.writeText(buildString {
+            append("#EXTM3U\n")
+            for (uri in playlist.uris) {
+                append("#EXTINF:-1,").append(titles[uri] ?: uri).append('\n')
+                append(uri).append('\n')
+            }
+        })
+        return out
+    }
+
+    /** Export de plusieurs playlists, à la suite, avec UN bilan. */
+    fun exportM3uAll(context: Context, playlists: List<Playlist>, titles: Map<String, String>) {
+        if (playlists.size == 1) return exportM3u(context, playlists[0], titles)
+        scope.launch {
+            val dir = context.getExternalFilesDir("Playlists")
+            if (dir == null) {
+                exportMessage.value = "Export impossible : stockage indisponible."
+                return@launch
+            }
+            val failed = ArrayList<String>()
+            for (p in playlists) {
+                try {
+                    writeM3u(dir, p, titles)
+                } catch (_: Exception) {
+                    failed.add(p.name)
+                }
+            }
+            exportMessage.value = if (failed.isEmpty())
+                "${playlists.size} playlists exportées dans ${dir.absolutePath}"
+            else "Export M3U échoué pour : ${failed.joinToString()}"
         }
     }
 
@@ -110,15 +198,7 @@ object PlaylistStore {
                     exportMessage.value = "Export impossible : stockage indisponible."
                     return@launch
                 }
-                val safe = playlist.name.replace(Regex("[^A-Za-z0-9 _-]"), "_")
-                val out = File(dir, "$safe.m3u8")
-                out.writeText(buildString {
-                    append("#EXTM3U\n")
-                    for (uri in playlist.uris) {
-                        append("#EXTINF:-1,").append(titles[uri] ?: uri).append('\n')
-                        append(uri).append('\n')
-                    }
-                })
+                val out = writeM3u(dir, playlist, titles)
                 exportMessage.value =
                     "« ${playlist.name} » exportée : ${out.absolutePath}"
             } catch (e: Exception) {

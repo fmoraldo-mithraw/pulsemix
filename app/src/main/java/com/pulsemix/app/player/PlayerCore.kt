@@ -417,6 +417,15 @@ object PlayerCore {
         exo.setHandleAudioBecomingNoisy(true)
 
         exo.addListener(object : Player.Listener {
+            override fun onPlaybackSuppressionReasonChanged(reason: Int) {
+                // Appel, assistant, guidage : le lecteur principal se tait
+                // (focus audio) mais la queue d'un fondu — sans focus à
+                // elle — continuait par-dessus l'appel. On l'efface.
+                if (reason != Player.PLAYBACK_SUPPRESSION_REASON_NONE && exoTail != null) {
+                    stopTail(gentle = true)
+                }
+            }
+
             override fun onIsPlayingChanged(playing: Boolean) {
                 isPlaying.value = playing
                 // La boucle d'entretien s'endort à l'arrêt : tout retour de
@@ -438,6 +447,16 @@ object PlayerCore {
             }
 
             override fun onMediaItemTransition(item: MediaItem?, reason: Int) {
+                // DJ : la piste silencieuse boucle toutes les 0,5 s
+                // (REPEAT) — rien à faire ; sans ce filtre, chaque tour
+                // écrivait l'état sur le disque et redessinait les widgets,
+                // des heures durant.
+                if (mode.value == PlayerMode.DJ &&
+                    reason == Player.MEDIA_ITEM_TRANSITION_REASON_REPEAT
+                ) return
+                // Nouveau passage d'un morceau (même titre rejoué, morceau
+                // en boucle) : une nouvelle lecture à compter
+                if (mode.value != PlayerMode.DJ) listenUri = null
                 // Le lecteur a enchaîné TOUT SEUL (fin de morceau atteinte)
                 // alors qu'une bascule attendait encore que sa queue soit
                 // prête. La queue, qui porte le morceau tout juste terminé,
@@ -524,9 +543,6 @@ object PlayerCore {
 
         mixer = DjMixer(appContext, object : DjMixer.Listener {
             override fun onTrackChanged(track: Track, phaseIndex: Int) {
-                djPosMs = 0L
-                djPosAt = android.os.SystemClock.elapsedRealtime()
-                djDurMs = 0L
                 // Annonce d'un set déjà arrêté (elle voyage ~1 s en différé) :
                 // ne pas écraser l'état d'un autre mode lancé entre-temps.
                 if (mode.value != PlayerMode.DJ || !mixer.isRunning) return
@@ -814,7 +830,13 @@ object PlayerCore {
                 // en cours — ce réveil deux fois par seconde ne servait plus
                 // qu'à user la batterie. Il s'interrompt et repart au premier
                 // signe de vie (lecture, minuterie, réglage d'effet).
-                if (exo.playWhenReady || sleepDeadline > 0 || fadeGain != 1f ||
+                // playWhenReady reste vrai en fin de file (ENDED), après
+                // stop() ou une erreur (IDLE) : seul un lecteur qui joue ou
+                // charge compte, sinon le tick ne s'endormait jamais.
+                val alive = exo.playWhenReady &&
+                    exo.playbackState != Player.STATE_ENDED &&
+                    exo.playbackState != Player.STATE_IDLE
+                if (alive || sleepDeadline > 0 || fadeGain != 1f ||
                     trebleExtraDb != 5f * trebleLevel.value ||
                     bassBoostExtraDb != 5f * bassLevel.value ||
                     exoSpeed != 1f + 0.08f * speedLevel.value ||
@@ -851,6 +873,8 @@ object PlayerCore {
 
     fun playNormal(tracks: List<Track>, startIndex: Int = 0) {
         resetAutoNextForLaunch()
+        // Plus de mix en cours : rien à enchaîner à la fin de cette file
+        mixSpec = null
         stopTail()
         if (tracks.isEmpty()) {
             // Comme Douce/Mix/DJ : dire pourquoi rien ne démarre
@@ -876,6 +900,7 @@ object PlayerCore {
 
     fun playDouce(all: List<Track>, softness: Float) {
         resetAutoNextForLaunch()
+        mixSpec = null
         stopTail()
         val soft = MixEngine.softSelection(all, softness)
         if (soft.isEmpty()) {
@@ -1009,8 +1034,12 @@ object PlayerCore {
     }
 
     /** Répétition des transitions d'un plan : seules les jonctions sont jouées. */
-    fun rehearseTransitions(mixPlan: MixEngine.MixPlan) =
+    fun rehearseTransitions(mixPlan: MixEngine.MixPlan) {
+        // Une répétition n'enchaîne sur rien : un mix précédent mémorisé
+        // lançait sinon un vrai set d'une heure à sa fin.
+        mixSpec = null
         startDj(mixPlan, 0, rehearsal = true)
+    }
 
     /** Démarre/arrête l'enregistrement du set DJ (fichier M4A). */
     fun toggleDjRecording() {
@@ -1149,6 +1178,24 @@ object PlayerCore {
     /** Micro-fondu de pause/reprise en cours (annulé par le geste suivant). */
     private var pauseFadeJob: Job? = null
 
+    /**
+     * « Lecture » venue de la session média (casque, voiture, écran
+     * verrouillé) : ces commandes appellent play() du lecteur directement.
+     * Set DJ terminé ou restauré, file perdue : c'est le chemin du bouton
+     * de l'appli qui sait (re)démarrer — sinon la piste silencieuse du DJ
+     * jouait, « en lecture », sans un son. @return vrai si pris en charge.
+     */
+    fun resumeFromSession(): Boolean {
+        if (!initialized) return false
+        if ((mode.value == PlayerMode.DJ && !mixer.isRunning) ||
+            (exo.mediaItemCount == 0 && queueTracks.isNotEmpty())
+        ) {
+            togglePlayPause()
+            return true
+        }
+        return false
+    }
+
     fun togglePlayPause() {
         endAlarmAudioOnGesture("pause/reprise")
         // Mode DJ restauré (ou terminé) : le moteur n'est pas lancé, on
@@ -1187,6 +1234,13 @@ object PlayerCore {
             // Après une erreur de lecture, ExoPlayer reste inerte tant qu'on
             // ne re-prépare pas : play/next semblaient morts.
             if (exo.playbackState == Player.STATE_IDLE) exo.prepare()
+            // File jouée jusqu'au bout (sans répétition) : le lecteur reste
+            // en ENDED et play() ne faisait rien — le bouton semblait mort.
+            // On repart du début de la file, comme le fait la session média.
+            if (exo.playbackState == Player.STATE_ENDED) {
+                val first = exo.currentTimeline.getFirstWindowIndex(exo.shuffleModeEnabled)
+                if (first != C.INDEX_UNSET) exo.seekTo(first, 0) else exo.seekTo(0, 0)
+            }
             // Reprise en douceur, symétrique de la pause
             fadeGain = 0f
             applyVolume()
@@ -1312,8 +1366,10 @@ object PlayerCore {
         // courant : l'appui relançait le même titre. Le bouton, lui, veut
         // dire « avance quand même » — cible calculée à la main.
         val target = if (exo.repeatMode == Player.REPEAT_MODE_ONE) {
-            val n = exo.mediaItemCount
-            if (n > 0) (exo.currentMediaItemIndex + 1) % n else C.INDEX_UNSET
+            // Ordre de LECTURE (aléatoire compris), en bouclant la file
+            if (exo.mediaItemCount > 0) exo.currentTimeline.getNextWindowIndex(
+                exo.currentMediaItemIndex, Player.REPEAT_MODE_ALL, exo.shuffleModeEnabled
+            ) else C.INDEX_UNSET
         } else {
             exo.nextMediaItemIndex
         }
@@ -1360,14 +1416,19 @@ object PlayerCore {
         // Même règle que next() : en répétition du morceau, l'index
         // « précédent » du lecteur désigne le morceau courant.
         val prevIndex = if (exo.repeatMode == Player.REPEAT_MODE_ONE) {
-            val n = exo.mediaItemCount
-            if (n > 0) (exo.currentMediaItemIndex - 1 + n) % n else C.INDEX_UNSET
+            if (exo.mediaItemCount > 0) exo.currentTimeline.getPreviousWindowIndex(
+                exo.currentMediaItemIndex, Player.REPEAT_MODE_ALL, exo.shuffleModeEnabled
+            ) else C.INDEX_UNSET
         } else {
             exo.previousMediaItemIndex
         }
         val go = {
             when {
-                restart -> exo.seekTo(restartIndex, 0)
+                restart -> {
+                    // Réécouté depuis le début : une nouvelle lecture à compter
+                    listenUri = null
+                    exo.seekTo(restartIndex, 0)
+                }
                 prevIndex != C.INDEX_UNSET -> exo.seekTo(prevIndex, 0)
                 else -> exo.seekToPreviousMediaItem()
             }
@@ -2333,6 +2394,10 @@ object PlayerCore {
             return
         }
         exoTail = player
+        // Égaliseur repris du pré-armement : pas encore adopté (eqTail).
+        // Tant qu'il ne l'est pas, releaseTail le libère — sur les chemins
+        // d'abandon (geste plus récent, garde-fou, erreur), il fuyait.
+        tailEqOrphan = eqFromPrearm
         val token = PendingSwitch(onSwitch, fromGesture)
         pendingSwitch = token
         // Le morceau que cette bascule doit quitter. Si la file a avancé
@@ -2531,6 +2596,7 @@ object PlayerCore {
                         // besoin — et seulement si l'égaliseur n'est pas à
                         // plat sur un geste (pas d'échange de basses, et
                         // l'insertion à la bascule peut cliquer).
+                        if (eqFromPrearm != null) tailEqOrphan = null
                         eqTail = eqFromPrearm ?: if (fromGesture && eqIsFlat()) null
                         else try {
                             android.media.audiofx.Equalizer(0, player.audioSessionId)
@@ -2584,6 +2650,7 @@ object PlayerCore {
                 if (!tailAudible) {
                     // L'égaliseur repris du pré-armement n'a pas été adopté
                     // (eqTail n'est posé que sur une queue audible) : libéré.
+                    if (tailEqOrphan === eqFromPrearm) tailEqOrphan = null
                     try {
                         eqFromPrearm?.release()
                     } catch (_: Exception) {
@@ -2814,7 +2881,17 @@ object PlayerCore {
      *   coupée net (L3 de l'état des lieux). Le champ est rendu tout de
      *   suite dans les deux cas : personne ne reprend ce lecteur.
      */
+    /** Égaliseur de la queue pas encore adopté (voir handOffTail). */
+    private var tailEqOrphan: android.media.audiofx.Equalizer? = null
+
     private fun releaseTail(gentle: Boolean = false) {
+        tailEqOrphan?.let {
+            tailEqOrphan = null
+            try {
+                it.release()
+            } catch (_: Exception) {
+            }
+        }
         val eq = eqTail
         eqTail = null
         val p = exoTail
@@ -3136,6 +3213,7 @@ object PlayerCore {
     /** Pré-écoute du « meilleur passage » d'un morceau. */
     fun playPreview(t: Track) {
         resetAutoNextForLaunch()
+        mixSpec = null
         stopTail()
         stopDjIfNeeded()
         mode.value = PlayerMode.NORMAL
@@ -3171,6 +3249,15 @@ object PlayerCore {
     fun removeFromQueue(index: Int) {
         if (mode.value == PlayerMode.DJ) return
         if (index < 0 || index >= queueTracks.size) return
+        // Dernier morceau retiré : c'est vider la file (sinon le lecteur
+        // tombait en fin de file et, en Mix, enchaînait un mix tout neuf).
+        if (queueTracks.size == 1) {
+            clearQueue()
+            return
+        }
+        // Le morceau en cours s'en va : un fondu ou une bascule en vol le
+        // visait — caducs (la bascule sauterait le morceau qui prend sa place).
+        if (index == exo.currentMediaItemIndex) stopTail()
         queueTracks = queueTracks.toMutableList().also { it.removeAt(index) }
         if (index < exo.mediaItemCount) exo.removeMediaItem(index)
         phaseStartIndices = phaseStartIndices.map { if (it > index) it - 1 else it }
@@ -3182,7 +3269,13 @@ object PlayerCore {
      *  grand rang au plus petit : chaque retrait ne décale pas les suivants. */
     fun removeFromQueue(indices: Collection<Int>) {
         if (mode.value == PlayerMode.DJ) return
-        for (i in indices.distinct().sortedDescending()) removeFromQueue(i)
+        val valid = indices.filter { it in queueTracks.indices }.distinct()
+        if (valid.isEmpty()) return
+        if (valid.size >= queueTracks.size) {
+            clearQueue()
+            return
+        }
+        for (i in valid.sortedDescending()) removeFromQueue(i)
     }
 
     /** Vide la file en cours : lecture arrêtée, plus rien de programmé. */
@@ -3296,6 +3389,65 @@ object PlayerCore {
         persistState()
     }
 
+    /**
+     * « Lire ensuite » de PLUSIEURS morceaux : ils passent juste après le
+     * morceau en cours, dans l'ordre donné, en un seul bloc. Les insérer un
+     * par un (à l'envers) se trompait d'ordre : file vide (le dernier
+     * partait en premier) et aléatoire (seul le premier restait « suivant »).
+     */
+    fun playNext(tracks: List<Track>) {
+        if (mode.value == PlayerMode.DJ) {
+            // Rien ne se passait, sans un mot
+            launchMessage.value = "Mode DJ : « Lire ensuite » n'est pas disponible, le set suit son plan."
+            return
+        }
+        val list = tracks.distinctBy { it.uri }
+        if (list.isEmpty()) return
+        if (list.size == 1) {
+            playNext(list[0])
+            return
+        }
+        if (!initialized || exo.mediaItemCount == 0 || queueTracks.isEmpty()) {
+            playNormal(list)
+            return
+        }
+        crossfadedFrom = null
+        val curUri = queueTracks.getOrNull(exo.currentMediaItemIndex)?.uri
+        val block = list.filter { it.uri != curUri }
+        if (block.isEmpty()) return
+        // Occurrences déjà dans la file (hors morceau en cours) : retirées,
+        // elles reviennent dans le bloc
+        val uris = block.map { it.uri }.toHashSet()
+        val cur0 = exo.currentMediaItemIndex
+        for (i in queueTracks.indices.reversed()) {
+            if (i == cur0 || queueTracks[i].uri !in uris) continue
+            queueTracks = queueTracks.toMutableList().also { it.removeAt(i) }
+            if (i < exo.mediaItemCount) exo.removeMediaItem(i)
+            phaseStartIndices = phaseStartIndices.map { if (it > i) it - 1 else it }
+        }
+        val cur = exo.currentMediaItemIndex.coerceAtLeast(0)
+        val target = (cur + 1).coerceAtMost(queueTracks.size)
+        val n = block.size
+        queueTracks = queueTracks.toMutableList().also { it.addAll(target, block) }
+        exo.addMediaItems(target, block.map { mediaItem(it) })
+        phaseStartIndices = phaseStartIndices.map { s -> if (s >= target) s + n else s }
+        if (exo.shuffleModeEnabled) {
+            val cur2 = exo.currentMediaItemIndex.coerceAtLeast(0)
+            val inserted = (target until target + n).toList()
+            val rest = (0 until exo.mediaItemCount)
+                .filter { it != cur2 && it !in inserted }
+                .shuffled()
+            exo.setShuffleOrder(
+                androidx.media3.exoplayer.source.ShuffleOrder.DefaultShuffleOrder(
+                    (listOf(cur2) + inserted + rest).toIntArray(),
+                    System.currentTimeMillis()
+                )
+            )
+        }
+        updateFromExo()
+        persistState()
+    }
+
     /** Saute directement à un élément de la file. */
     fun playQueueItem(index: Int) {
         if (mode.value == PlayerMode.DJ) return
@@ -3314,11 +3466,20 @@ object PlayerCore {
     /** Retire un morceau supprimé de la file en cours (hors mode DJ). */
     fun onTrackDeleted(uri: String) {
         if (mode.value == PlayerMode.DJ) return // le moteur sautera le fichier
-        val idx = queueTracks.indexOfFirst { it.uri == uri }
-        if (idx < 0) return
-        queueTracks = queueTracks.toMutableList().also { it.removeAt(idx) }
-        if (idx < exo.mediaItemCount) exo.removeMediaItem(idx)
-        phaseStartIndices = phaseStartIndices.map { if (it > idx) it - 1 else it }
+        // TOUTES ses occurrences (un même titre peut figurer deux fois) :
+        // un fichier effacé resté dans la file arrêtait la lecture en route.
+        val hits = queueTracks.indices.filter { queueTracks[it].uri == uri }
+        if (hits.isEmpty()) return
+        if (hits.size >= queueTracks.size) {
+            clearQueue()
+            return
+        }
+        if (exo.currentMediaItemIndex in hits) stopTail()
+        for (idx in hits.reversed()) {
+            queueTracks = queueTracks.toMutableList().also { it.removeAt(idx) }
+            if (idx < exo.mediaItemCount) exo.removeMediaItem(idx)
+            phaseStartIndices = phaseStartIndices.map { if (it > idx) it - 1 else it }
+        }
         updateFromExo()
         persistState()
     }
@@ -3671,7 +3832,10 @@ object PlayerCore {
     private fun stopDjIfNeeded() {
         if (mixer.isRunning) mixer.stop()
         exo.volume = 1f
-        exo.repeatMode = Player.REPEAT_MODE_OFF
+        // Défait la boucle de la piste silencieuse du DJ — et seulement
+        // elle : hors DJ, c'était le réglage de répétition de l'utilisateur
+        // qui sautait en silence (arrêt du réveil, par exemple).
+        if (mode.value == PlayerMode.DJ) exo.repeatMode = Player.REPEAT_MODE_OFF
     }
 
     // ------------------------------------------------- enchaînement des mix
@@ -3760,6 +3924,8 @@ object PlayerCore {
         // Un lancement qui ne vient pas du réveil rend la sortie au canal
         // média : le réveil est fini dès que l'utilisateur lance autre chose.
         if (alarmAudio && !alarmLaunching) setAlarmAudio(false)
+        // La file n'est plus celle du réveil : « Arrêter » ne la coupera pas
+        if (!alarmLaunching) AlarmClock.onUserLaunch()
     }
 
     // ---------------------------------------------------- canal du réveil
@@ -3887,6 +4053,7 @@ object PlayerCore {
      */
     private fun startAutoNext(seconds: Int = 3) {
         val spec = mixSpec ?: return
+        if (mode.value == PlayerMode.DJ && djSetRehearsal) return
         if (autoNextSuppressed) return
         if (autoJob?.isActive == true) return
         // Réveil borné : le Handler et les delay() continuent de tourner
@@ -4012,13 +4179,26 @@ object PlayerCore {
         if (!isPlaying.value) return false
         if (spec.dj) {
             if (mode.value != PlayerMode.DJ || !mixer.isRunning) return false
-            val added = mixer.appendPlan(next)
+            // Sans les morceaux déjà au set (comme en Mix) : un set « comme
+            // ce morceau » régénéré repart de la même graine — elle et ses
+            // voisins revenaient, et la file désignait la mauvaise occurrence.
+            val known = queueTracks.map { it.uri }.toHashSet()
+            val phases = next.phases
+                .map { ph -> MixEngine.Phase(ph.name, ph.tracks.filter { it.uri !in known }, ph.mood) }
+                .filter { it.tracks.isNotEmpty() }
+            if (phases.isEmpty()) return false
+            val added = mixer.appendPlan(
+                MixEngine.MixPlan(next.id, next.name, next.description, phases)
+            )
             if (added == 0) return false
-            val phases = next.phases.filter { it.tracks.isNotEmpty() }
             plan = MixEngine.MixPlan(next.id, next.name, next.description, old.phases + phases)
             planName.value = next.name + " (DJ)"
             phaseNames.value = plan?.phases?.map { it.name } ?: emptyList()
-            queueTracks = queueTracks + phases.flatMap { it.tracks }
+            // Comme le moteur (appendPlan) : seuls les morceaux analysés
+            // entrent au set — la file n'en montre pas d'autres
+            queueTracks = queueTracks + phases.flatMap { ph ->
+                ph.tracks.filter { it.analyzed && it.bpm > 0f }
+            }
             transLog("enchaînement en fondu (DJ) : $added passage(s) ajoutés au set — « ${next.name} »")
             persistState()
             return true

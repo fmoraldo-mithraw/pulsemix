@@ -217,7 +217,10 @@ object LibraryScanner {
                                 var g = if (upToDate.genre.isEmpty())
                                     readGenre(context, doc.uri) else "-"
                                 if (g == "-") g = GenreClassifier.infer(upToDate)
-                                if (g != upToDate.genre) store.put(upToDate.copy(genre = g))
+                                // Pas pour un morceau supprimé entre-temps
+                                if (g != upToDate.genre && store.get(upToDate.uri) != null) {
+                                    store.put(upToDate.copy(genre = g))
+                                }
                             }
                             _progress.value =
                                 Progress(done.incrementAndGet(), total, upToDate.title)
@@ -361,7 +364,15 @@ object LibraryScanner {
         // favori ou une exclusion appliqués pendant
         // qu'il décodait étaient silencieusement
         // écrasés par la photo d'avant.
-        val cur = store.get(uriStr) ?: existing
+        val fresh = store.get(uriStr)
+        // Morceau SUPPRIMÉ pendant son analyse (il était dans la
+        // bibliothèque, il n'y est plus) : ne pas le faire revenir en
+        // « non analysé » — c'est ce que faisait l'écriture ci-dessous.
+        if (fresh == null && existing != null) {
+            pending.remove(uriStr)
+            return null
+        }
+        val cur = fresh ?: existing
         // Réglages faits à la main : ils survivent à
         // l'analyse. Sans ça, un BPM corrigé ou un
         // meilleur passage choisi sur un morceau pas

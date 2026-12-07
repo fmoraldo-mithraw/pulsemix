@@ -127,19 +127,26 @@ fun PlaylistsScreen(vm: PlayerViewModel, onBack: () -> Unit) {
             onDismissRequest = { showMerge = false },
             title = { Text("Fusionner ${picked.size} playlists") },
             text = {
+                val taken = playlists.any { it.name == mergeName.trim() }
                 OutlinedTextField(
                     value = mergeName,
                     onValueChange = { mergeName = it },
                     label = { Text("Nom de la nouvelle playlist") },
-                    singleLine = true
+                    singleLine = true,
+                    // Un nom déjà pris REMPLACE la playlist existante :
+                    // prévenir plutôt qu'écraser en silence.
+                    supportingText = if (taken) {
+                        { Text("Ce nom existe déjà : cette playlist sera remplacée.") }
+                    } else null
                 )
             },
             confirmButton = {
+                val taken = playlists.any { it.name == mergeName.trim() }
                 Button(enabled = mergeName.isNotBlank(), onClick = {
                     vm.mergePlaylists(mergeName.trim(), picked)
                     selected = emptySet()
                     showMerge = false
-                }) { Text("Fusionner") }
+                }) { Text(if (taken) "Remplacer" else "Fusionner") }
             },
             dismissButton = { TextButton(onClick = { showMerge = false }) { Text("Annuler") } }
         )
@@ -265,7 +272,7 @@ fun PlaylistsScreen(vm: PlayerViewModel, onBack: () -> Unit) {
                             if (picked.size >= 2) showMerge = true
                         },
                         SelectionAction("Exporter m3u", Icons.Rounded.Share) {
-                            picked.forEach { vm.exportPlaylist(it) }
+                            vm.exportPlaylists(picked)
                             selected = emptySet()
                         },
                         SelectionAction("Supprimer", Icons.Rounded.Delete, destructive = true) {
@@ -899,7 +906,13 @@ fun TagsScreen(vm: PlayerViewModel, onBack: () -> Unit) {
                             }
                         }
                     }
-                    itemsIndexed(appliedList, key = { i, _ -> appliedKeys[i] }) { _, s ->
+                    // getOrNull : la liste (état) peut être lue plus neuve que
+                    // ses clés (calculées à la composition précédente) pendant
+                    // qu'une correction arrive — l'index débordait.
+                    itemsIndexed(
+                        appliedList,
+                        key = { i, s -> appliedKeys.getOrNull(i) ?: "a:${s.uri}#i$i" }
+                    ) { _, s ->
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             modifier = Modifier.fillMaxWidth()

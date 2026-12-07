@@ -642,7 +642,10 @@ object MixEngine {
         // l'allongement des transitions pro (~26 s : le passage est
         // allongé d'autant par le moteur) — sinon
         // les estimations de durée d'un plan sont trop courtes
-        if (dj) t.segmentMs.coerceAtLeast(60_000L) + djPassageExtraMs
+        // (seulement pour les morceaux qui s'y prêtent : DjMixer.proSuited)
+        if (dj) t.segmentMs.coerceAtLeast(60_000L) +
+            (if (djPassageExtraMs > 0L && com.pulsemix.app.player.DjMixer.proSuited(t))
+                djPassageExtraMs else 0L)
         else t.durationMs.coerceAtLeast(60_000L)
 
     /** Allongement de chaque passage DJ en transitions pro : la durée du

@@ -231,8 +231,24 @@ fun PlaylistDetailScreen(vm: PlayerViewModel, name: String, onBack: () -> Unit) 
             )
         }
         val selecting = selected.isNotEmpty()
+        // Clés par OCCURRENCE (URI, suffixé pour un doublon) : une clé
+        // « rang|URI » changeait à chaque échange — la ligne tenue sous le
+        // doigt était recréée et le glisser s'arrêtait après une place.
+        val rowKeys = remember(rows) {
+            val seen = HashMap<String, Int>()
+            rows.map { (_, t) ->
+                val n = (seen[t.uri] ?: 0) + 1
+                seen[t.uri] = n
+                if (n == 1) t.uri else "${t.uri}#$n"
+            }
+        }
+        // Bibliothèque À JOUR pour le geste en cours (lu au moment du pas)
+        val byUriNow by androidx.compose.runtime.rememberUpdatedState(byUri)
         LazyColumn {
-            itemsIndexed(rows, key = { _, r -> r.first.toString() + "|" + r.second.uri }) { pos, (idx, t) ->
+            itemsIndexed(
+                rows,
+                key = { i, r -> rowKeys.getOrNull(i) ?: "${r.second.uri}#i$i" }
+            ) { pos, (idx, t) ->
                 val isSel = idx in selected
                 val toggle = { selected = if (isSel) selected - idx else selected + idx }
                 Row(
@@ -300,13 +316,13 @@ fun PlaylistDetailScreen(vm: PlayerViewModel, name: String, onBack: () -> Unit) 
                                             dragAccum += amount.y
                                             val step = 56.dp.toPx()
                                             while (dragAccum > step / 2 &&
-                                                moveRow(vm, currentName, byUri, rowPos, +1)
+                                                moveRow(vm, currentName, byUriNow, rowPos, +1)
                                             ) {
                                                 rowPos++
                                                 dragAccum -= step
                                             }
                                             while (dragAccum < -step / 2 &&
-                                                moveRow(vm, currentName, byUri, rowPos, -1)
+                                                moveRow(vm, currentName, byUriNow, rowPos, -1)
                                             ) {
                                                 rowPos--
                                                 dragAccum += step

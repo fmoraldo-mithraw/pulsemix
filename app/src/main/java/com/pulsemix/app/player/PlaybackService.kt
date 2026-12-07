@@ -262,6 +262,10 @@ class PlaybackService : MediaSessionService() {
                 else super.seekTo(mediaItemIndex, positionMs)
             }
 
+            override fun play() {
+                if (!PlayerCore.resumeFromSession()) super.play()
+            }
+
             override fun seekToNext() {
                 PlayerCore.next()
             }

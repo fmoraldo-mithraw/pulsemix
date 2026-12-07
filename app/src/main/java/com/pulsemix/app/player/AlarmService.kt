@@ -130,6 +130,11 @@ class AlarmService : Service() {
                 // Impossible à balayer : seuls les boutons la retirent
                 .setOngoing(true)
                 .setAutoCancel(false)
+                // Android 14 laisse balayer une notification « continue » sur
+                // téléphone déverrouillé : balayée, elle vaut « Arrêter » —
+                // sinon le réveil ne finissait jamais (service vivant,
+                // volume alarme jamais rendu).
+                .setDeleteIntent(dismiss)
                 .setSilent(true)
             for (min in AlarmClock.SNOOZE_CHOICES) {
                 b.addAction(0, "+$min min", snoozeIntent(context, min))

@@ -33,6 +33,29 @@ object Graph {
 class PulseMixApp : Application() {
     override fun onCreate() {
         super.onCreate()
+        // Démarré AVANT le premier déverrouillage (réveil de secours, voir
+        // player/LockedBoot.kt) : le stockage de l'appli est illisible,
+        // toute initialisation planterait. Elle attend le déverrouillage.
+        if (!com.pulsemix.app.player.LockedAlarms.isUnlocked(this)) {
+            androidx.core.content.ContextCompat.registerReceiver(
+                this,
+                object : android.content.BroadcastReceiver() {
+                    override fun onReceive(c: Context, i: android.content.Intent) {
+                        try {
+                            unregisterReceiver(this)
+                        } catch (_: Exception) {
+                        }
+                        installCrashLogger()
+                        logLastExitReasons()
+                        Graph.init(this@PulseMixApp)
+                    }
+                },
+                android.content.IntentFilter(android.content.Intent.ACTION_USER_UNLOCKED),
+                // Diffusion du système : reçue même non exporté
+                androidx.core.content.ContextCompat.RECEIVER_NOT_EXPORTED
+            )
+            return
+        }
         installCrashLogger()
         logLastExitReasons()
         Graph.init(this)

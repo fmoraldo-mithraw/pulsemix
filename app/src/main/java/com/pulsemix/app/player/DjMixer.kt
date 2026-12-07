@@ -921,11 +921,25 @@ class DjMixer(private val context: Context, private val listener: Listener) {
          * classique, le jazz, le calme… ; sinon seulement à tempo élevé
          * ET avec de l'énergie.
          */
+        /** Verdicts de [proSuited] déjà rendus : la fonction est appelée à
+         *  chaque bloc audio (fadeSpecPro) et ses regex coûtent. La clé
+         *  porte tout ce qui entre dans le verdict. */
+        private val proSuitedCache = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
+
         internal fun proSuited(t: Track): Boolean {
+            val key = "${t.uri}|${t.genre}|${t.title}|${t.artist}|${t.bpm}|${t.energyMean}"
+            proSuitedCache[key]?.let { return it }
+            if (proSuitedCache.size > 4_000) proSuitedCache.clear()
+            return proSuitedUncached(t).also { proSuitedCache[key] = it }
+        }
+
+        private fun proSuitedUncached(t: Track): Boolean {
             val genre = t.genre.takeIf { it.isNotBlank() && it != "-" }
                 ?: com.pulsemix.app.mix.GenreClassifier.infer(t)
-            if (NON_PRO_GENRES.containsMatchIn(genre)) return false
+            // Club d'abord : « Classic House », « Soulful House », « Piano
+            // House », « Ambient Techno » sont de la musique de club
             if (PRO_GENRES.containsMatchIn(genre)) return true
+            if (NON_PRO_GENRES.containsMatchIn(genre)) return false
             return t.bpm >= PRO_MIN_BPM && t.energyMean >= ENERGETIC_MIN
         }
 
@@ -1285,6 +1299,13 @@ class DjMixer(private val context: Context, private val listener: Listener) {
         running = true
         paused = false
         pendingJump = -1
+        // État d'un set précédent : un double appui resté en attente
+        // coupait le premier morceau du set suivant ; l'horloge de purge,
+        // remise à zéro par le nouveau set, annulait le différé des titres.
+        cutRequested = false
+        pendingSeek = -1f
+        outFlushedAtFrame = -1L
+        framesGlobalShared = 0L
         resetManualControls()
         startSegIndex = segments.indexOfFirst { it.phaseIndex >= startPhase }
             .let { if (it < 0) 0 else it }
@@ -1445,9 +1466,17 @@ class DjMixer(private val context: Context, private val listener: Listener) {
         // Medley : le pré-roll est admis sans montée adjacente (voir
         // preRollMs) — sous un blend de 20-30 s, entrer une phrase avant
         // le drop vaut mieux que teaser le drop lui-même.
-        val preRelaxed: Boolean = false
+        val preRelaxed: Boolean = false,
+        // Déplacement : repère du 0 % de la barre de CE passage (celui du
+        // deck qu'on quitte) — la barre ne saute pas d'un repère à l'autre.
+        // null : l'ancre (reprise « DJ sur ce morceau »).
+        val seekOriginMs: Long? = null
     ) {
         val track: Track = segment.track
+
+        /** Set auquel ce deck appartient : un set redémarré entre-temps
+         *  (start) arrête son décodeur au lieu de le laisser tourner. */
+        private val myRun = runGeneration
 
         // Normalisation du volume : atténue/renforce vers un niveau commun.
         // Gain MESURÉ à l'analyse (gainDb != 0) de préférence, formule
@@ -1704,6 +1733,11 @@ class DjMixer(private val context: Context, private val listener: Listener) {
          *  audio seulement. */
         var pretargetRate: Float? = null
 
+        /** Avance (frames de sortie avant la fin du passage) à laquelle le
+         *  glissement vers [pretargetRate] doit être fini : fondu + avance
+         *  d'ouverture du deck suivant. */
+        var pretargetLeadF = 0L
+
         /** Section (structure) d'où ce deck SORT : celle qui contient la
          *  fin de son passage. null sans structure. */
         val exitKind: StructureDetector.SectionKind?
@@ -1815,11 +1849,13 @@ class DjMixer(private val context: Context, private val listener: Listener) {
             else 0.0
             logicalEndMs = end
             exitKind = sectionAt(sections, end - 1)
-            progressFrom = if (seekFromMs != null && end > anchor)
-                ((startMs - anchor).toFloat() / (end - anchor))
+            val origin = seekOriginMs ?: anchor
+            progressFrom = if (seekFromMs != null && end > origin)
+                ((startMs - origin).toFloat() / (end - origin))
                     .coerceIn(0f, 0.98f)
             else 0f
-            passageStartMs = if (progressFrom > 0f) anchor else startMs
+            passageStartMs = if (seekFromMs != null && seekOriginMs != null) origin
+            else if (progressFrom > 0f) origin else startMs
             // Au-delà de la fin logique, la musique CONTINUE sous le fondu
             // de sortie (16 s de marge : une boucle de 8 temps à 60 BPM et
             // le débord du fondu). La boucle de sortie ne sert plus qu'en
@@ -1853,11 +1889,11 @@ class DjMixer(private val context: Context, private val listener: Listener) {
                         }
                     }
                     var offered = false
-                    while (!closed && running && !offered) {
+                    while (!closed && running && myRun == runGeneration && !offered) {
                         offered = queue.offer(stereo, 100, TimeUnit.MILLISECONDS)
                     }
                     if (offered) openLatch.countDown()
-                    !closed && running
+                    !closed && running && myRun == runGeneration
                 }
                 decoderDone = true
                 openLatch.countDown()
@@ -2218,7 +2254,10 @@ class DjMixer(private val context: Context, private val listener: Listener) {
             // génération passée est refermé sans être joué.
             val gen: Int,
             // Enchaînement long des transitions pro (pour le journal)
-            val long: Boolean = false
+            val long: Boolean = false,
+            // Réouverture du MÊME morceau pour un déplacement : son échec
+            // ne fait pas sauter le passage suivant
+            val seek: Boolean = false
         )
 
         val openResult =
@@ -2230,6 +2269,23 @@ class DjMixer(private val context: Context, private val listener: Listener) {
         // refermée. Avant, le seek était simplement jeté : barre sourde
         // pendant toute la fenêtre d'ouverture.
         var openGen = 0
+
+        /**
+         * Publie le résultat d'une ouverture (fils DjOpen / DjSeek). Le plus
+         * RÉCENT gagne : un résultat plus ancien arrivé après le neuf le
+         * remplaçait et le refermait — puis la boucle jetait l'ancien comme
+         * périmé, `opening` restait levé pour toujours et le set se figeait.
+         * Un résultat d'un set déjà fini (redémarrage) est refermé tout de
+         * suite : personne ne le consommerait.
+         */
+        fun publishOpen(r: OpenResult) {
+            if (!running || gen != runGeneration) {
+                r.deck?.close()
+                return
+            }
+            val prev = openResult.getAndUpdate { p -> if (p != null && p.gen > r.gen) p else r }
+            if (prev != null && prev.gen > r.gen) r.deck?.close() else prev?.deck?.close()
+        }
         // Volume appliqué sur l'AudioTrack (masterVolume + micro-fondus de
         // pause) : posé seulement quand il change.
         var trackVol = 1f
@@ -2521,9 +2577,18 @@ class DjMixer(private val context: Context, private val listener: Listener) {
                     if (manualRamp) {
                         a.nudgeTowardNatural(0.005f, framesGlobal, target)
                     } else if (pre != null) {
-                        // Glissement vers sa part du calage : 0,3 %/s, lancé
-                        // assez tôt pour être en place avant le fondu.
-                        a.nudgeTowardNatural(PRE_GLIDE_STEP, framesGlobal, target)
+                        // Glissement vers sa part du calage : 0,3 %/s quand
+                        // le temps le permet (inaudible) ; plus vite s'il
+                        // manque — ouverture déjà en vol (enchaînement de
+                        // set tardif, déplacement près de la fin) : A doit
+                        // être calé AVANT que le fondu soit programmé, sinon
+                        // les deux decks se mélangent à deux tempos.
+                        val gap = abs(target - a.curRate)
+                        val blocksLeft = (a.remainingOut - a.pretargetLeadF) / BLOCK_FRAMES
+                        val fast = 2f * NATURAL_STEP
+                        val step = if (opening || blocksLeft <= 0L) fast
+                        else max(PRE_GLIDE_STEP, min(fast, gap / blocksLeft))
+                        a.nudgeTowardNatural(step, framesGlobal, target)
                     } else if (framesGlobal > fadeEndF + SETTLE_FRAMES) {
                         a.nudgeTowardNatural(NATURAL_STEP, framesGlobal, target)
                     }
@@ -2634,7 +2699,8 @@ class DjMixer(private val context: Context, private val listener: Listener) {
                             val d = Deck(
                                 segIdx, segments[segIdx], curRate, factor,
                                 playToEnd = segIdx == segments.size - 1,
-                                seekFromMs = at
+                                seekFromMs = at,
+                                seekOriginMs = from
                             )
                             val ok = if (d.open()) d else { d.close(); null }
                             // Réserve décodée courte : le geste attend, mais
@@ -2651,9 +2717,9 @@ class DjMixer(private val context: Context, private val listener: Listener) {
                             val bpmEff = segments[segIdx].track.bpm * curRate
                             val seekFadeS = if (bpmEff > 0f) 2 * barSeconds(bpmEff)
                             else SEEK_FADE_S
-                            openResult.getAndSet(
-                                OpenResult(ok, seekFadeS, KIND_EQ, true, -1, og)
-                            )?.deck?.close()
+                            publishOpen(
+                                OpenResult(ok, seekFadeS, KIND_EQ, true, -1, og, seek = true)
+                            )
                         }
                     }
                 }
@@ -2743,6 +2809,7 @@ class DjMixer(private val context: Context, private val listener: Listener) {
                             // chaque transition.
                             val gap = abs(rateA0 * manual - a.curRate)
                             val glideF = ((gap / PRE_GLIDE_PER_S + 2.0) * OUT_SR).toLong()
+                            a.pretargetLeadF = fadeF + PREOPEN_LEAD_S * OUT_SR
                             a.pretargetRate = if (
                                 remain <= fadeF + PREOPEN_LEAD_S * OUT_SR +
                                     max(4L * OUT_SR, glideF)
@@ -2783,9 +2850,9 @@ class DjMixer(private val context: Context, private val listener: Listener) {
                                 )
                                 // getAndSet : un résultat non encore consommé
                                 // (ouverture supplantée) est refermé, jamais fuité.
-                                openResult.getAndSet(
+                                publishOpen(
                                     OpenResult(b, fadeS, fadeKind, jumping, jt, og, fadeLong)
-                                )?.deck?.close()
+                                )
                             }
                         }
                     } else if (nextIdx >= segments.size &&
@@ -2815,7 +2882,12 @@ class DjMixer(private val context: Context, private val listener: Listener) {
                     }
                     // Saut demandé au-delà du dernier morceau : rien à jouer
                     // ensuite — le désarmer plutôt que le retraiter sans fin.
-                    if (jumping && nextIdx >= segments.size) pendingJump = -1
+                    if (jumping && nextIdx >= segments.size) {
+                        pendingJump = -1
+                        // Double appui sur le dernier morceau : rien après,
+                        // la coupe ne doit pas rester en attente
+                        cutRequested = false
+                    }
                 }
 
                 // Deck suivant prêt : programmer le fondu, aligné sur la
@@ -2834,8 +2906,14 @@ class DjMixer(private val context: Context, private val listener: Listener) {
                         // Le passage suivant n'a pas pu s'ouvrir : le set
                         // saute ce morceau (ou s'arrête s'il était le
                         // dernier) — ça s'entend, ça se journalise.
-                        diag("ouverture impossible du passage suivant : morceau sauté")
-                        failedForSeg = a.segIndex
+                        if (ready.seek) {
+                            // Déplacement raté (décodeur lent) : le morceau
+                            // continue où il en était, le set aussi.
+                            diag("déplacement impossible : le morceau continue")
+                        } else {
+                            diag("ouverture impossible du passage suivant : morceau sauté")
+                            failedForSeg = a.segIndex
+                        }
                         if (ready.jumping) pendingJump = -1
                     } else if (pj2 != -1 && pj2 != ready.jumpTarget) {
                         // Un autre saut est arrivé pendant l'ouverture
@@ -2915,7 +2993,8 @@ class DjMixer(private val context: Context, private val listener: Listener) {
                                 val longer = a.remainingOut - toPrev
                                 val shorter = budget - toPhrase
                                 when {
-                                    toPrev >= 0L && longer <= fadeF + 2L * barF0 -> {
+                                    toPrev >= 0L && longer >= barF0 &&
+                                        longer <= fadeF + 2L * barF0 -> {
                                         fadeUse = longer
                                         toPrev to "phrase (fondu allongé)"
                                     }
@@ -3754,10 +3833,16 @@ class DjMixer(private val context: Context, private val listener: Listener) {
                     val durMs = if (a.progressFrom < 0.99f)
                         (restMs / (1f - a.progressFrom)).toLong() else restMs
                     val posMs = (durMs - restMs) + a.framesOut * 1000L / OUT_SR
-                    ui.post {
-                        listener.onProgress(p.coerceIn(0f, 1f))
-                        listener.onProgressMs(posMs.coerceIn(0L, durMs), durMs)
-                    }
+                    val dur = max(0L, durMs)
+                    ui.post { listener.onProgress(p.coerceIn(0f, 1f)) }
+                    // Même différé que l'annonce du morceau (latence de
+                    // sortie) : la notification ne montre pas la durée du
+                    // nouveau passage sous le titre de l'ancien.
+                    ui.postDelayed({
+                        if (gen == runGeneration) {
+                            listener.onProgressMs(posMs.coerceIn(0L, dur), dur)
+                        }
+                    }, outLatencyMs)
                 }
             }
         } catch (e: Exception) {

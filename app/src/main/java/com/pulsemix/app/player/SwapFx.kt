@@ -127,7 +127,13 @@ internal class SwapFx(
 
     private fun roll(gf: Long) {
         val rb = rollBuf ?: return
-        if (gf >= rollStart) {
+        if (gf >= swapF + DjMixer.SWAP_CUT_A_FRAMES) {
+            // Après le « 1 », le sortant est coupé : la boucle se tait
+            // d'elle-même. Elle comptait sur le gain nul du fondu — fader
+            // manuel tenu, le roll au huitième de temps tournait sans fin.
+            outL = 0f
+            outR = 0f
+        } else if (gf >= rollStart) {
             val t = gf - rollStart
             if (t < beatI) {
                 rb[t.toInt() * 2] = outL

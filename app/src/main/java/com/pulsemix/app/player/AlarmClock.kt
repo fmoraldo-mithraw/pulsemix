@@ -99,6 +99,31 @@ object AlarmClock {
     val ringLabel = MutableStateFlow("Réveil PulseMix")
     private var ringSource = "mix:douce"
 
+    /** Une sonnerie est en cours : de [fire] jusqu'à « Arrêter » ou
+     *  « Répéter » (stopRinging). Indépendant du canal audio, qui peut
+     *  repasser en média (geste, sortie connectée, rampe + 30 min) alors
+     *  que la notification du réveil est toujours là. */
+    @Volatile private var ringActive = false
+
+    /** La file en cours est celle du réveil (lancée par [launchNow]) : à
+     *  l'arrêt du réveil, c'est elle qu'on coupe. Faux dès que
+     *  l'utilisateur lance autre chose (voir [onUserLaunch]) — « Arrêter »
+     *  ne doit pas couper SA musique. */
+    @Volatile private var ownsPlayback = false
+
+    /** Génération de sonnerie : incrémentée à chaque arrêt. Un lancement
+     *  encore en vol (chargement de la bibliothèque, d'une playlist…)
+     *  compare la sienne et abandonne si le réveil a été arrêté entre-temps
+     *  — sinon la musique partait APRÈS « Arrêter », sans notification
+     *  pour la couper. */
+    @Volatile private var ringGen = 0
+
+    /** Sonnerie reçue dont la musique n'est pas encore partie (instant,
+     *  ms epoch) : seule autorisation pour l'écran du réveil de (re)lancer
+     *  la musique (voir ensureLaunched). En prefs : survit à la mort du
+     *  processus entre la sonnerie et l'ouverture de l'écran. */
+    private const val KEY_RING_PENDING_AT = "ringPendingAt"
+
     /** Volume média d'avant le réveil, copié en prefs (voir restoreVolume). */
     private const val KEY_VOLUME_BEFORE = "volumeBeforeAlarm"
 
@@ -172,6 +197,21 @@ object AlarmClock {
             // ce bloc ne tourne qu'une fois par processus, toujours avant
             // que startRamp n'écrive la clé du réveil en cours.
             if (p.contains(KEY_VOLUME_BEFORE)) restoreVolume(context)
+            // Sonné AVANT déverrouillage (alarme du système, voir
+            // LockedAlarms) : la sonnerie a bien eu lieu — réveil unique
+            // désactivé comme après une sonnerie normale, pas « manqué ».
+            LockedAlarms.stop(context)
+            LockedAlarms.consumeFired(context)?.let { (id, at) ->
+                p.edit().putLong(KEY_LAST_FIRED, at).apply()
+                val a = alarms.value.firstOrNull { it.id == id }
+                if (a != null && !a.repeating && a.enabled) {
+                    alarms.value = alarms.value.map {
+                        if (it.id == id) it.copy(enabled = false) else it
+                    }
+                    p.edit().putString(KEY_ALARMS, AlarmSchedule.writeAlarms(alarms.value)).apply()
+                }
+                log("sonnerie jouée avant déverrouillage (${fmt(at)}) prise en compte")
+            }
             // Réveil MANQUÉ ? Programmé, heure dépassée, jamais reçu : c'est
             // l'anomalie « le réveil ne marche plus » — journalisée avec ce
             // que le système sait, pour ne plus la chercher à l'aveugle.
@@ -278,7 +318,40 @@ object AlarmClock {
     }
 
     /** Un réveil sonne-t-il en ce moment ? */
-    val isRinging: Boolean get() = PlayerCore.alarmRinging
+    val isRinging: Boolean
+        get() = ringActive || PlayerCore.alarmRinging || fallback != null
+
+    /** L'utilisateur lance lui-même une lecture (PlayerCore) : la file
+     *  n'est plus celle du réveil. */
+    fun onUserLaunch() {
+        ownsPlayback = false
+    }
+
+    /** Une playlist a été renommée : les réveils, l'agenda et la sonnerie
+     *  en cours qui la jouaient suivent le nouveau nom. */
+    fun renamePlaylistSource(context: Context, old: String, new: String) {
+        val from = "playlist:$old"
+        val to = "playlist:$new"
+        var changed = false
+        if (alarms.value.any { it.source == from }) {
+            alarms.value = alarms.value.map { if (it.source == from) it.copy(source = to) else it }
+            persistAlarms(context)
+            changed = true
+        }
+        for (cfg in CalendarAlarms.configs.value.values) {
+            if (cfg.source == from) {
+                CalendarAlarms.setConfig(context, cfg.copy(source = to))
+                changed = true
+            }
+        }
+        if (ringSource == from) {
+            ringSource = to
+            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+                .putString(KEY_RING_SOURCE, to).apply()
+        }
+        // La sonnerie programmée porte sa source dans son intent : ré-armée
+        if (changed) schedule(context)
+    }
 
     /** Copie d'un réveil, insérée juste après lui ; rend l'id de la copie. */
     fun duplicateAlarm(context: Context, id: Int): Int? {
@@ -294,9 +367,14 @@ object AlarmClock {
 
     /** Remet un réveil supprimé à sa place (annulation de la suppression). */
     fun restoreAlarm(context: Context, alarm: Alarm, index: Int) {
-        if (alarms.value.any { it.id == alarm.id }) return
+        // Son id a pu être repris entre-temps (« + » pendant l'annulation :
+        // les ids sont max + 1) : le réveil revient sous un id neuf au lieu
+        // d'être perdu.
+        val restored = if (alarms.value.any { it.id == alarm.id })
+            alarm.copy(id = (alarms.value.maxOfOrNull { it.id } ?: 0) + 1)
+        else alarm
         alarms.value = alarms.value.toMutableList().apply {
-            add(index.coerceIn(0, size), alarm)
+            add(index.coerceIn(0, size), restored)
         }
         persistAlarms(context)
         schedule(context)
@@ -447,6 +525,13 @@ object AlarmClock {
         }
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
             .putLong(KEY_SCHEDULED_FOR, at).apply()
+        // Copie lisible avant le premier déverrouillage (voir LockedAlarms) ;
+        // on tourne déverrouillé : l'alarme de secours verrouillée n'a plus
+        // lieu d'être.
+        LockedAlarms.remember(
+            context, at, description, if (useCal) -1 else nextAlarm!!.first.id
+        )
+        LockedAlarms.cancelLocked(context)
         // Vérification auprès du système : la prochaine alarme-réveil qu'il
         // connaît est-elle la nôtre ? (getNextAlarmClock couvre toutes les
         // applis ; si une autre sonne avant, on ne peut rien conclure.)
@@ -474,6 +559,8 @@ object AlarmClock {
     private fun unschedule(context: Context) {
         val am = context.getSystemService(AlarmManager::class.java) ?: return
         am.cancel(firePending(context))
+        LockedAlarms.forget(context)
+        LockedAlarms.cancelLocked(context)
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
             .remove(KEY_SCHEDULED_FOR).apply()
         armedInfo.value = ""
@@ -527,6 +614,13 @@ object AlarmClock {
 
     /** Coupe la musique, la sonnerie de secours et la montée du volume. */
     private fun stopRinging(context: Context) {
+        // Un lancement en vol abandonne (voir ringGen) ; la prochaine
+        // sonnerie n'est plus prise pour un doublon de celle-ci.
+        ringGen++
+        lastLaunchAt = 0L
+        ringActive = false
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .remove(KEY_RING_PENDING_AT).apply()
         rampJob?.cancel()
         rampJob = null
         channelJob?.cancel()
@@ -535,11 +629,14 @@ object AlarmClock {
         watchdogJob = null
         stopFallbackRingtone()
         try {
-            PlayerCore.stopPlayback()
+            // Seulement la musique du réveil : si l'utilisateur a lancé la
+            // sienne entre-temps, « Arrêter » ne la coupe pas.
+            if (ownsPlayback) PlayerCore.stopPlayback()
             // Retour au canal média : le réveil est fini
             PlayerCore.setAlarmAudio(false)
         } catch (_: Exception) {
         }
+        ownsPlayback = false
         restoreVolume(context)
         log("réveil arrêté")
     }
@@ -733,20 +830,41 @@ object AlarmClock {
                 label = alarmLabel(a)
             }
         }
-        ringSource = source
-        ringLabel.value = label
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
-            .putString(KEY_RING_SOURCE, source)
-            .putString(KEY_RING_LABEL, label)
-            .apply()
         schedule(context) // sonnerie suivante
-        // Une lecture est déjà en cours : on est réveillé, et le réveil ne
-        // doit pas remplacer ce qu'on écoute. Rien n'est lancé ni coupé.
         if (PlayerCore.isPlaying.value) {
+            if (ringActive && ownsPlayback) {
+                // Un réveil précédent sonne encore, jamais arrêté : sa
+                // musique continue (pas de nouvelle file), mais ce réveil-ci
+                // fait son travail — canal alarme, volume remonté, titre et
+                // notification à jour. Sans ça, le réveil de secours restait
+                // muet derrière une musique repassée en média (au plancher).
+                log("un réveil sonne déjà : sa musique continue, le son remonte")
+                ringLabel.value = label
+                AlarmService.postNotification(context)
+                try {
+                    PlayerCore.setAlarmAudio(chooseChannel(context))
+                } catch (_: Exception) {
+                }
+                startRamp(context)
+                onDone()
+                return
+            }
+            // Une lecture lancée par l'utilisateur : il est réveillé, et le
+            // réveil ne doit pas remplacer ce qu'il écoute. Rien n'est lancé
+            // ni coupé — et la source / le titre du réveil en cours (s'il y
+            // en a un) restent les siens.
             log("lecture déjà en cours : le réveil ne change rien")
             onDone()
             return
         }
+        ringSource = source
+        ringLabel.value = label
+        ringActive = true
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putString(KEY_RING_SOURCE, source)
+            .putString(KEY_RING_LABEL, label)
+            .putLong(KEY_RING_PENDING_AT, System.currentTimeMillis())
+            .apply()
         log("état : ${backgroundState(context)}")
         // Journal 14 : cinq matins de suite, « alarme reçue », « alarme
         // programmée »… puis PLUS RIEN — le service de réveil en
@@ -824,6 +942,13 @@ object AlarmClock {
     fun ensureLaunched(context: Context) {
         val recent = android.os.SystemClock.elapsedRealtime() - lastLaunchAt < 2 * 60_000L
         if (recent || PlayerCore.isPlaying.value) return
+        // Seulement pour une sonnerie dont la musique n'est jamais partie :
+        // rouvrir l'écran plus tard (notification touchée, rotation) après
+        // une pause relançait tout le réveil — nouvelle file, canal alarme,
+        // volume remonté.
+        val pendingAt = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getLong(KEY_RING_PENDING_AT, 0L)
+        if (pendingAt <= 0L || System.currentTimeMillis() - pendingAt > 15 * 60_000L) return
         launchOnce(context, "écran du réveil") {}
     }
 
@@ -846,16 +971,27 @@ object AlarmClock {
         } catch (_: Exception) {
         }
 
+        // Source et génération figées MAINTENANT : un autre réveil reçu
+        // pendant le chargement ne doit pas changer ce que celui-ci joue, et
+        // un « Arrêter » pendant le chargement doit l'annuler (ringGen).
+        val gen = ringGen
+        val src = ringSource
+        fun stopped(): Boolean {
+            if (gen == ringGen) return false
+            log("réveil arrêté pendant le lancement : rien n'est joué")
+            return true
+        }
         GlobalScope.launch(Dispatchers.Main) {
             var launched = false
             try {
-                log("sonnerie « ${ringLabel.value} » : ${sourceLabel(ringSource)}, rampe ${rampMinutes.value} min")
+                log("sonnerie « ${ringLabel.value} » : ${sourceLabel(src)}, rampe ${rampMinutes.value} min")
                 val store = com.pulsemix.app.Graph.store
                 // Bibliothèque pas lue au bout de 30 s (disque lent, fichier
                 // énorme) : on ne reste pas muet, la sonnerie de secours part.
                 val loaded = kotlinx.coroutines.withTimeoutOrNull(30_000L) {
                     store.loaded.first { it }
                 }
+                if (stopped()) return@launch
                 if (loaded == null) {
                     log("bibliothèque pas chargée à temps : sonnerie de secours")
                     startFallbackRingtone(context)
@@ -892,7 +1028,6 @@ object AlarmClock {
                     startFallbackRingtone(context)
                     return@launch
                 }
-                val src = ringSource
                 val playlist: List<com.pulsemix.app.data.Track>? = when {
                     src.startsWith("playlist:") -> {
                         val name = src.removePrefix("playlist:")
@@ -919,6 +1054,7 @@ object AlarmClock {
                     }
                     else -> null
                 }
+                if (stopped()) return@launch
                 if (playlist != null) {
                     // Playlist supprimée, vide ou morceaux introuvables : le
                     // réveil sonne quand même, sur toute la bibliothèque.
@@ -946,6 +1082,7 @@ object AlarmClock {
                             MixEngine.proposeMixes(all, dj = true)
                                 .find { it.id == id }
                         }
+                        if (stopped()) return@launch
                         if (plan != null) {
                             PlayerCore.startDj(wakePlan(plan))
                             // Le réveil ne doit pas s'arrêter au bout du set
@@ -959,7 +1096,8 @@ object AlarmClock {
                     }
                 }
                 launched = true
-                log("lancement demandé ($ringSource)")
+                ownsPlayback = true
+                log("lancement demandé ($src)")
             } catch (e: Exception) {
                 // Une exception ici laissait la notification affichée et
                 // le téléphone MUET, sans une trace : journalisée, et la
@@ -968,6 +1106,12 @@ object AlarmClock {
                 startFallbackRingtone(context)
             } finally {
                 PlayerCore.alarmLaunching = false
+                // Musique partie (ou sonnerie de secours) : l'écran du
+                // réveil n'a plus à la lancer
+                if (launched || fallback != null) {
+                    context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+                        .remove(KEY_RING_PENDING_AT).apply()
+                }
                 onDone()
                 try {
                     wl.release()
@@ -984,7 +1128,7 @@ object AlarmClock {
             // musique a démarré, arrêtée à la main, puis une sonnerie
             // inarrêtable). On surveille en continu : le premier son
             // entendu ou le premier geste désarme le filet.
-            if (launched) startWatchdog(context)
+            if (launched && gen == ringGen) startWatchdog(context)
         }
     }
 
@@ -1035,6 +1179,14 @@ object AlarmClock {
         userActed = true
         watchdogJob?.cancel()
         watchdogJob = null
+        // Réveillé : la montée du volume (canal alarme du SYSTÈME, partagé
+        // avec les autres applis de réveil) s'arrête là ; le volume d'avant
+        // sera rendu à l'arrêt du réveil.
+        if (rampJob?.isActive == true) {
+            log("geste ($reason) : montée du volume arrêtée")
+            rampJob?.cancel()
+            rampJob = null
+        }
     }
 
     /** Journal du réveil (service_log.txt, tag [Réveil]) : chaque étape

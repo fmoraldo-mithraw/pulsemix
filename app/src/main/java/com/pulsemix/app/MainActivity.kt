@@ -70,7 +70,10 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        handleViewIntent(intent)
+        // Seulement au vrai lancement : recréée (rotation, mode sombre),
+        // l'activité retrouve son intent d'origine — le fichier ouvert
+        // depuis une autre appli repartait de zéro à chaque rotation.
+        if (savedInstanceState == null) handleViewIntent(intent)
 
         if (Build.VERSION.SDK_INT >= 33) {
             registerForActivityResult(
