@@ -890,6 +890,36 @@ class DjMixer(private val context: Context, private val listener: Listener) {
          *  ([KIND_*]), et [long] = transition normale à durée doublée. */
         internal data class ProChoice(val fadeS: Double, val kind: Int, val long: Boolean)
 
+        private val PRO_GENRES = Regex(
+            "[ée]lectr|house|techno|trance|dance|danse|\\bedm\\b|dubstep|drum|\\bdnb\\b|" +
+                "hardstyle|hardcore|gabber|disco|club|garage|breakbeat|dub\\b|psy|eurobeat",
+            RegexOption.IGNORE_CASE
+        )
+        private val NON_PRO_GENRES = Regex(
+            "acousti|unplugged|piano|classi|symphon|orchestr|jazz|blues|folk|country|" +
+                "chanson|ambient|calme|lo.?fi|soul|gospel|ballad|bande originale|soundtrack",
+            RegexOption.IGNORE_CASE
+        )
+
+        /** Tempo au-delà duquel un morceau énergique sans genre connu est
+         *  tenu pour « dansant ». */
+        const val PRO_MIN_BPM = 118f
+
+        /**
+         * Le morceau se prête-t-il aux gestes pro (roll, wash, brake,
+         * spinback, enchaînement long) ? Oui pour l'électro / la dance
+         * (tag genre, sinon genre déduit) ; non pour l'acoustique, le
+         * classique, le jazz, le calme… ; sinon seulement à tempo élevé
+         * ET avec de l'énergie.
+         */
+        internal fun proSuited(t: Track): Boolean {
+            val genre = t.genre.takeIf { it.isNotBlank() && it != "-" }
+                ?: com.pulsemix.app.mix.GenreClassifier.infer(t)
+            if (NON_PRO_GENRES.containsMatchIn(genre)) return false
+            if (PRO_GENRES.containsMatchIn(genre)) return true
+            return t.bpm >= PRO_MIN_BPM && t.energyMean >= ENERGETIC_MIN
+        }
+
         /** Part des bas-médiums au-delà de laquelle un morceau est tenu
          *  pour chanté (lowMidRatio). */
         const val VOCAL_LOWMID = 0.35f
@@ -938,6 +968,12 @@ class DjMixer(private val context: Context, private val listener: Listener) {
                 current, curRate, next, rate, jumping, lastKind,
                 exitKind, sectionAt(nextSections, anchorMs)
             )
+            // Gestes pro réservés à la musique de club : sur un morceau
+            // acoustique, un roll, un brake ou une réverbe sonnent faux.
+            // Les deux morceaux doivent s'y prêter ; sinon, transition normale.
+            if (!proSuited(current) || !proSuited(next)) {
+                return ProChoice(base.first, base.second, false)
+            }
             val effA = current.bpm * curRate
             val effB = next.bpm * rate
             if (effA <= 0f || effB <= 0f) return ProChoice(base.first, base.second, false)
@@ -1686,7 +1722,7 @@ class DjMixer(private val context: Context, private val listener: Listener) {
             segMs = max(segMs, min(MIN_SEGMENT_MS, track.durationMs - anchor))
             // Transitions pro : le passage est ALLONGÉ de ~26 s (longBars),
             // pour que la minute forte se joue entière avant la jonction.
-            if (!playToEnd && proMode && track.bpm > 0f) {
+            if (!playToEnd && proMode && track.bpm > 0f && proSuited(track)) {
                 segMs += Math.round(longBars(track.bpm) * 4.0 * 60_000.0 / track.bpm)
             }
             if (track.bpm > 0f) {

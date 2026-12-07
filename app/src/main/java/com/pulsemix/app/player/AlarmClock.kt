@@ -740,6 +740,13 @@ object AlarmClock {
             .putString(KEY_RING_LABEL, label)
             .apply()
         schedule(context) // sonnerie suivante
+        // Une lecture est déjà en cours : on est réveillé, et le réveil ne
+        // doit pas remplacer ce qu'on écoute. Rien n'est lancé ni coupé.
+        if (PlayerCore.isPlaying.value) {
+            log("lecture déjà en cours : le réveil ne change rien")
+            onDone()
+            return
+        }
         log("état : ${backgroundState(context)}")
         // Journal 14 : cinq matins de suite, « alarme reçue », « alarme
         // programmée »… puis PLUS RIEN — le service de réveil en

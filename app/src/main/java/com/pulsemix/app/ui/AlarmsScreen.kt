@@ -165,9 +165,11 @@ fun AlarmsScreen(vm: PlayerViewModel, modifier: Modifier = Modifier) {
     val listState = rememberLazyListState()
     val scope = rememberCoroutineScope()
     val snackbar = remember { SnackbarHostState() }
-    LaunchedEffect(scrollTo, alarms) {
+    // Rangés par heure de sonnerie (l'ordre stocké reste celui de création)
+    val sorted = remember(alarms) { alarms.sortedWith(compareBy({ it.hour }, { it.minute }, { it.id })) }
+    LaunchedEffect(scrollTo, sorted) {
         val id = scrollTo ?: return@LaunchedEffect
-        val idx = alarms.indexOfFirst { it.id == id }
+        val idx = sorted.indexOfFirst { it.id == id }
         if (idx >= 0) {
             listState.animateScrollToItem(1 + idx)
             scrollTo = null
@@ -207,7 +209,7 @@ fun AlarmsScreen(vm: PlayerViewModel, modifier: Modifier = Modifier) {
                     }
                 }
             }
-            items(alarms, key = { it.id }) { a ->
+            items(sorted, key = { it.id }) { a ->
                 // Glisser à gauche : dupliquer (la carte revient en place) ;
                 // à droite : supprimer, avec « Annuler » dans la barre du bas.
                 val dismissState = rememberSwipeToDismissBoxState(
@@ -396,11 +398,18 @@ private fun AlarmCard(
                     .clickable { onToggleExpand() }
             ) {
                 Column(Modifier.weight(1f)) {
+                    // Déplié : toucher l'heure ouvre le choix de l'heure
                     Text(
                         "%02d:%02d".format(alarm.hour, alarm.minute),
                         style = MaterialTheme.typography.displaySmall,
                         fontWeight = FontWeight.Bold,
-                        color = if (alarm.enabled) MaterialTheme.colorScheme.onSurface else dim
+                        color = if (!alarm.enabled) dim
+                        else if (expanded) MaterialTheme.colorScheme.primary
+                        else MaterialTheme.colorScheme.onSurface,
+                        modifier = if (expanded) Modifier
+                            .clip(MaterialTheme.shapes.small)
+                            .clickable { showTime = true }
+                        else Modifier
                     )
                     Text(
                         listOf(alarm.label, daysText(alarm.days))
@@ -445,9 +454,6 @@ private fun AlarmCard(
             AnimatedVisibility(expanded) {
                 Column {
                     Spacer(Modifier.height(12.dp))
-                    OutlinedButton(onClick = { showTime = true }) { Text("Changer l'heure") }
-
-                    Spacer(Modifier.height(8.dp))
                     var label by remember(alarm.id) { mutableStateOf(alarm.label) }
                     OutlinedTextField(
                         value = label,

@@ -340,9 +340,35 @@ class DjMixerSpecTest {
         exitKind: StructureDetector.SectionKind? = null,
         lastKind: Int = -1
     ) = DjMixer.fadeSpecPro(
-        a, 1f, b, rate, jumping, lastKind = lastKind,
+        club(a), 1f, club(b), rate, jumping, lastKind = lastKind,
         nextSections = sections, anchorMs = 60_000L, exitKind = exitKind
     )
+
+    /** Genre électro par défaut : les gestes pro lui sont réservés. */
+    private fun club(t: Track) = if (t.genre.isBlank()) t.copy(genre = "techno") else t
+
+    @Test
+    fun `pro - morceau acoustique ou calme - transition normale, pas de geste pro`() {
+        val rate = DjMixer.computeRate(128f, 100f)
+        val a = track("a", 128f, energyMean = 0.2f)
+        val folk = track("b", 100f, energyMean = 0.2f).copy(genre = "Folk acoustique")
+        val c = pro(a, folk, rate = rate)
+        assertTrue(c.kind != DjMixer.KIND_SPINBACK && c.kind != DjMixer.KIND_BRAKE)
+        assertEquals(false, c.long)
+        // Même tempo, sortie de drop vers drop : pas de roll sur de l'acoustique
+        val folk2 = track("b", 128f, energyMean = 0.2f).copy(genre = "acoustic")
+        val c2 = pro(a, folk2, rate = 1f)
+        assertTrue(c2.kind != DjMixer.KIND_ROLL)
+        assertEquals(false, c2.long)
+    }
+
+    @Test
+    fun `proSuited - electro, sinon tempo eleve et energie`() {
+        assertTrue(DjMixer.proSuited(track("x", 90f).copy(genre = "Deep House")))
+        assertEquals(false, DjMixer.proSuited(track("x", 130f, energyMean = 0.3f).copy(genre = "Jazz")))
+        assertTrue(DjMixer.proSuited(track("x", 128f, energyMean = 0.2f).copy(genre = "Pop")))
+        assertEquals(false, DjMixer.proSuited(track("x", 95f, energyMean = 0.2f).copy(genre = "Pop")))
+    }
 
     private fun vocal(uri: String, bpm: Float, camelot: String = "--") = Track(
         uri = uri, title = uri, artist = "", durationMs = 180_000L,
