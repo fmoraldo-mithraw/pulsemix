@@ -70,6 +70,10 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Filet : processus démarré avant le premier déverrouillage (réveil
+        // de secours) — l'initialisation attendait le déverrouillage ; elle
+        // est faite au plus tard ici (sans effet si déjà faite).
+        com.pulsemix.app.Graph.init(applicationContext)
         // Seulement au vrai lancement : recréée (rotation, mode sombre),
         // l'activité retrouve son intent d'origine — le fichier ouvert
         // depuis une autre appli repartait de zéro à chaque rotation.

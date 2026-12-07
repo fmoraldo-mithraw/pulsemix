@@ -59,12 +59,15 @@ class VoiceAlarmActivity : Activity() {
 
     private fun dismissAlarm(intent: Intent) {
         AlarmClock.init(applicationContext)
-        if (AlarmClock.isRinging) {
+        val mode = intent.getStringExtra(SysAlarm.EXTRA_ALARM_SEARCH_MODE)
+        // « Supprime l'alarme de 18h » vise CE réveil : même si un autre
+        // sonne, c'est lui qu'on désactive.
+        val targeted = mode == SysAlarm.ALARM_SEARCH_MODE_TIME && intent.hasExtra(SysAlarm.EXTRA_HOUR)
+        if (AlarmClock.isRinging && !targeted) {
             AlarmClock.dismiss(applicationContext)
             toast("Réveil arrêté")
             return
         }
-        val mode = intent.getStringExtra(SysAlarm.EXTRA_ALARM_SEARCH_MODE)
         if (mode == SysAlarm.ALARM_SEARCH_MODE_TIME && intent.hasExtra(SysAlarm.EXTRA_HOUR)) {
             val hour = intent.getIntExtra(SysAlarm.EXTRA_HOUR, -1)
             val minute = intent.getIntExtra(SysAlarm.EXTRA_MINUTES, 0)

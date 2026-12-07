@@ -200,7 +200,8 @@ object AlarmClock {
             // Sonné AVANT déverrouillage (alarme du système, voir
             // LockedAlarms) : la sonnerie a bien eu lieu — réveil unique
             // désactivé comme après une sonnerie normale, pas « manqué ».
-            LockedAlarms.stop(context)
+            // (La sonnerie système, si elle sonne encore, continue jusqu'à
+            // « Arrêter » : se déverrouiller ne vaut pas l'arrêter.)
             LockedAlarms.consumeFired(context)?.let { (id, at) ->
                 p.edit().putLong(KEY_LAST_FIRED, at).apply()
                 val a = alarms.value.firstOrNull { it.id == id }
@@ -319,7 +320,14 @@ object AlarmClock {
 
     /** Un réveil sonne-t-il en ce moment ? */
     val isRinging: Boolean
-        get() = ringActive || PlayerCore.alarmRinging || fallback != null
+        get() = fallback != null || PlayerCore.alarmRinging ||
+            // Sonnerie en cours dont le son est bien celui du réveil : sa
+            // musique joue, ou elle est en train d'être lancée. Une
+            // notification oubliée depuis le matin ne compte pas.
+            (ringActive && (
+                (ownsPlayback && PlayerCore.isPlaying.value) ||
+                    android.os.SystemClock.elapsedRealtime() - lastLaunchAt < 2 * 60_000L
+                ))
 
     /** L'utilisateur lance lui-même une lecture (PlayerCore) : la file
      *  n'est plus celle du réveil. */
@@ -529,7 +537,9 @@ object AlarmClock {
         // on tourne déverrouillé : l'alarme de secours verrouillée n'a plus
         // lieu d'être.
         LockedAlarms.remember(
-            context, at, description, if (useCal) -1 else nextAlarm!!.first.id
+            context, at, description,
+            if (useCal) -1 else nextAlarm!!.first.id,
+            if (useCal) cal!!.source else nextAlarm!!.first.source
         )
         LockedAlarms.cancelLocked(context)
         // Vérification auprès du système : la prochaine alarme-réveil qu'il
@@ -777,6 +787,7 @@ object AlarmClock {
      * répétition), ré-arme sur la sonnerie suivante puis lance la musique
      * (voir plus bas : notification, lancement direct, service).
      */
+    @OptIn(DelicateCoroutinesApi::class)
     fun fire(context: Context, intent: Intent, onDone: () -> Unit) {
         com.pulsemix.app.Graph.init(context)
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
@@ -841,11 +852,27 @@ object AlarmClock {
                 log("un réveil sonne déjà : sa musique continue, le son remonte")
                 ringLabel.value = label
                 AlarmService.postNotification(context)
+                val useAlarm = try {
+                    chooseChannel(context)
+                } catch (_: Exception) {
+                    false
+                }
                 try {
-                    PlayerCore.setAlarmAudio(chooseChannel(context))
+                    PlayerCore.setAlarmAudio(useAlarm)
                 } catch (_: Exception) {
                 }
                 startRamp(context)
+                // Retour au média, recompté depuis CE réveil : l'échéance du
+                // précédent repassait en média en pleine nouvelle sonnerie.
+                channelJob?.cancel()
+                channelJob = null
+                if (useAlarm) {
+                    channelJob = GlobalScope.launch(Dispatchers.Main) {
+                        delay(rampMinutes.value.coerceIn(1, 15) * 60_000L + ALARM_CHANNEL_GRACE_MS)
+                        log("rampe + 30 min : canal média rendu")
+                        PlayerCore.setAlarmAudio(false)
+                    }
+                }
                 onDone()
                 return
             }
@@ -887,6 +914,33 @@ object AlarmClock {
         } catch (e: Exception) {
             log("service de réveil refusé : ${e::class.java.simpleName} ${e.message?.take(160)}")
         }
+    }
+
+    /**
+     * Sonnerie d'un redémarrage de nuit dont l'alarme de secours tombe
+     * téléphone DÉJÀ déverrouillé (voir LockedAlarms) : le réveil normal
+     * n'a pas été ré-armé à temps — on le fait sonner ici, avec sa musique.
+     */
+    fun fireAfterLockedBoot(
+        context: Context,
+        alarmId: Int,
+        source: String,
+        label: String,
+        onDone: () -> Unit
+    ) {
+        val intent = Intent(context, AlarmReceiver::class.java).setAction(ACTION_FIRE).apply {
+            if (alarmId >= 0) {
+                putExtra(EXTRA_KIND, KIND_ALARM)
+                putExtra(EXTRA_ALARM_ID, alarmId)
+            } else {
+                // Agenda : même chemin qu'une répétition (source + titre)
+                putExtra(EXTRA_KIND, KIND_SNOOZE)
+                putExtra(EXTRA_SOURCE, source)
+                putExtra(EXTRA_LABEL, label)
+            }
+        }
+        log("alarme de secours reçue déverrouillé : réveil normal")
+        fire(context, intent, onDone)
     }
 
     /** Instant du dernier lancement (elapsedRealtime) : le broadcast, le

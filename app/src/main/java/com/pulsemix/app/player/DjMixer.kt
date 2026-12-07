@@ -899,9 +899,21 @@ class DjMixer(private val context: Context, private val listener: Listener) {
          *  ([KIND_*]), et [long] = transition normale à durée doublée. */
         internal data class ProChoice(val fadeS: Double, val kind: Int, val long: Boolean)
 
+        // « électro », pas « electric » / « électrique » (Electric Blues,
+        // Electric Folk) ; psytrance, pas « psychedelic » ; drum & bass,
+        // pas « drum ».
         private val PRO_GENRES = Regex(
-            "[ée]lectr|house|techno|trance|dance|danse|\\bedm\\b|dubstep|drum|\\bdnb\\b|" +
-                "hardstyle|hardcore|gabber|disco|club|garage|breakbeat|dub\\b|psy|eurobeat",
+            "[ée]lectro|house|techno|trance|dance|danse|\\bedm\\b|dubstep|" +
+                "drum ?(&|and|'?n'?) ?bass|\\bdnb\\b|hardstyle|hardcore|gabber|disco|club|" +
+                "garage|breakbeat|psytrance|\\bgoa\\b|eurobeat",
+            RegexOption.IGNORE_CASE
+        )
+
+        /** Styles de club sans ambiguïté : ils l'emportent sur un mot
+         *  « non club » du même tag (Classic House, Soulful House, Piano
+         *  House, Jazz House, Ambient Techno…). */
+        private val CLUB_CORE = Regex(
+            "house|techno|trance|dubstep|drum ?(&|and|'?n'?) ?bass|\\bdnb\\b|hardstyle|\\bedm\\b",
             RegexOption.IGNORE_CASE
         )
         private val NON_PRO_GENRES = Regex(
@@ -936,10 +948,13 @@ class DjMixer(private val context: Context, private val listener: Listener) {
         private fun proSuitedUncached(t: Track): Boolean {
             val genre = t.genre.takeIf { it.isNotBlank() && it != "-" }
                 ?: com.pulsemix.app.mix.GenreClassifier.infer(t)
-            // Club d'abord : « Classic House », « Soulful House », « Piano
-            // House », « Ambient Techno » sont de la musique de club
-            if (PRO_GENRES.containsMatchIn(genre)) return true
-            if (NON_PRO_GENRES.containsMatchIn(genre)) return false
+            val club = PRO_GENRES.containsMatchIn(genre)
+            val nonClub = NON_PRO_GENRES.containsMatchIn(genre)
+            // Un mot « non club » écarte le morceau (Electroacoustic,
+            // Electro Swing reste club)… sauf style de club sans ambiguïté
+            // (« Classic House », « Ambient Techno » sont du club)
+            if (club && (!nonClub || CLUB_CORE.containsMatchIn(genre))) return true
+            if (nonClub) return false
             return t.bpm >= PRO_MIN_BPM && t.energyMean >= ENERGETIC_MIN
         }
 
@@ -2263,6 +2278,10 @@ class DjMixer(private val context: Context, private val listener: Listener) {
         val openResult =
             java.util.concurrent.atomic.AtomicReference<OpenResult?>(null)
         var opening = false
+        // L'ouverture en vol est-elle une transition AUTOMATIQUE (deck
+        // suivant) ? Saut ou déplacement : l'entrant est calé sur le tempo
+        // ACTUEL du sortant — le sortant ne doit plus glisser d'ici là.
+        var openingAuto = false
         // Jeton des ouvertures en vol : un seek reçu pendant qu'un deck
         // s'ouvre (8 s avant chaque transition, désormais) l'incrémente et
         // prend la main — l'ancienne ouverture, quand elle aboutit, est
@@ -2563,7 +2582,7 @@ class DjMixer(private val context: Context, private val listener: Listener) {
                 //    le morceau s'installer, puis on glisse à ~1 %/s.
                 //  - cran de vitesse demandé à la main : réponse immédiate
                 //    (~11 %/s), l'utilisateur doit entendre son geste.
-                if (deckB == null) {
+                if (deckB == null && !(opening && !openingAuto)) {
                     val level = PlayerCore.speedLevel.value
                     // Base = sa part du calage à venir (pretargetRate) ou
                     // le tempo naturel ; le cran de vitesse s'y multiplie.
@@ -2690,6 +2709,7 @@ class DjMixer(private val context: Context, private val listener: Listener) {
                         val to = a.logicalEndMs
                         val at = from + ((to - from) * ps).toLong()
                         opening = true
+                        openingAuto = false
                         val og = openGen
                         val curRate = a.curRate
                         val segIdx = a.segIndex
@@ -2825,6 +2845,7 @@ class DjMixer(private val context: Context, private val listener: Listener) {
                             remain <= fadeF + PREOPEN_LEAD_S * OUT_SR
                         ) {
                             opening = true
+                            openingAuto = !jumping
                             val jt = pendingJump
                             val og = openGen
                             thread(name = "DjOpen") {

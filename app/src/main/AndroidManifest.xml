@@ -161,6 +161,11 @@
             android:name=".player.LockedAlarmReceiver"
             android:directBootAware="true"
             android:exported="false" />
+        <service
+            android:name=".player.LockedRingService"
+            android:directBootAware="true"
+            android:exported="false"
+            android:foregroundServiceType="mediaPlayback" />
 
         <!-- Ré-armement après redémarrage : celui-ci doit être exporté pour
              que le système puisse lui livrer BOOT_COMPLETED. -->

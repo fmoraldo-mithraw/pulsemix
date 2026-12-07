@@ -232,7 +232,13 @@ object LibraryScanner {
                                 val title = analyzeOne(
                                     context, doc.uri, doc.name ?: "?", existing, store, analyzer
                                 ) { name -> _progress.value = Progress(done.get(), total, name) }
-                                    ?: return@withPermit
+                                if (title == null) {
+                                    // null = arrêt demandé… ou morceau supprimé
+                                    // pendant son analyse : celui-là compte
+                                    // comme fait, la progression va au bout.
+                                    if (!stopRequested) done.incrementAndGet()
+                                    return@withPermit
+                                }
                                 val d = done.incrementAndGet()
                                 _progress.value = Progress(d, total, title)
                                 if (d % 5 == 0) store.saveSoon()
@@ -280,6 +286,11 @@ object LibraryScanner {
                     if (stopRequested) break
                     val uri = Uri.parse(u)
                     val existing = store.get(u)
+                    // Supprimé depuis sa mise en file : ne pas le faire revenir
+                    if (existing == null) {
+                        done++
+                        continue
+                    }
                     val name = try {
                         DocumentFile.fromSingleUri(context, uri)?.name
                     } catch (_: Exception) {
@@ -287,7 +298,15 @@ object LibraryScanner {
                     } ?: existing?.title ?: "?"
                     val title = analyzeOne(context, uri, name, existing, store, analyzer) {
                         _progress.value = Progress(done, total, it)
-                    } ?: break
+                    }
+                    if (title == null) {
+                        // Arrêt demandé : on s'arrête. Morceau supprimé pendant
+                        // son analyse : on passe au suivant — un seul morceau
+                        // effacé abandonnait le reste du lot.
+                        if (stopRequested) break
+                        done++
+                        continue
+                    }
                     done++
                     _progress.value = Progress(done, total, title)
                 }

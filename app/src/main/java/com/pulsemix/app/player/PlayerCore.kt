@@ -3925,7 +3925,8 @@ object PlayerCore {
         // média : le réveil est fini dès que l'utilisateur lance autre chose.
         if (alarmAudio && !alarmLaunching) setAlarmAudio(false)
         // La file n'est plus celle du réveil : « Arrêter » ne la coupera pas
-        if (!alarmLaunching) AlarmClock.onUserLaunch()
+        // (sauf enchaînement automatique du mix du réveil : internalLaunch)
+        if (!alarmLaunching && !internalLaunch) AlarmClock.onUserLaunch()
     }
 
     // ---------------------------------------------------- canal du réveil
@@ -3947,6 +3948,10 @@ object PlayerCore {
     /** Vrai pendant que [AlarmClock] lance sa lecture : les lancements de
      *  cette fenêtre ne rendent pas le canal média (cf. resetAutoNextForLaunch). */
     @Volatile internal var alarmLaunching = false
+
+    /** Lancement fait par PlayerCore lui-même (enchaînement automatique
+     *  d'un mix) : ce n'est pas l'utilisateur qui reprend la main. */
+    @Volatile private var internalLaunch = false
 
     private fun audioAttrs(): AudioAttributes =
         AudioAttributes.Builder()
@@ -4138,7 +4143,15 @@ object PlayerCore {
                     }
                     if (!stillEnding) return@withContext
                     if (next != null) {
-                        if (spec.dj) startDj(next) else startMix(next)
+                        // Lancement INTERNE (enchaînement du même mix) : la
+                        // file reste celle de qui l'avait lancée — un réveil
+                        // garde la main sur sa musique (« Arrêter » la coupe).
+                        internalLaunch = true
+                        try {
+                            if (spec.dj) startDj(next) else startMix(next)
+                        } finally {
+                            internalLaunch = false
+                        }
                     } else {
                         launchMessage.value =
                             "Impossible d'enchaîner : plus assez de morceaux " +
@@ -4186,17 +4199,20 @@ object PlayerCore {
             val phases = next.phases
                 .map { ph -> MixEngine.Phase(ph.name, ph.tracks.filter { it.uri !in known }, ph.mood) }
                 .filter { it.tracks.isNotEmpty() }
-            if (phases.isEmpty()) return false
+            // Que des morceaux déjà joués (petite bibliothèque) : on les
+            // reprend, en fondu — mieux qu'un redémarrage sec du set
+            val toAppend = phases.ifEmpty { next.phases.filter { it.tracks.isNotEmpty() } }
+            if (toAppend.isEmpty()) return false
             val added = mixer.appendPlan(
-                MixEngine.MixPlan(next.id, next.name, next.description, phases)
+                MixEngine.MixPlan(next.id, next.name, next.description, toAppend)
             )
             if (added == 0) return false
-            plan = MixEngine.MixPlan(next.id, next.name, next.description, old.phases + phases)
+            plan = MixEngine.MixPlan(next.id, next.name, next.description, old.phases + toAppend)
             planName.value = next.name + " (DJ)"
             phaseNames.value = plan?.phases?.map { it.name } ?: emptyList()
             // Comme le moteur (appendPlan) : seuls les morceaux analysés
             // entrent au set — la file n'en montre pas d'autres
-            queueTracks = queueTracks + phases.flatMap { ph ->
+            queueTracks = queueTracks + toAppend.flatMap { ph ->
                 ph.tracks.filter { it.analyzed && it.bpm > 0f }
             }
             transLog("enchaînement en fondu (DJ) : $added passage(s) ajoutés au set — « ${next.name} »")
