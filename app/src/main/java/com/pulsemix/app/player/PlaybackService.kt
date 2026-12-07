@@ -238,8 +238,29 @@ class PlaybackService : MediaSessionService() {
                 djDurationMs() ?: super.getBufferedPosition()
 
             override fun isCurrentMediaItemSeekable(): Boolean =
-                if (PlayerCore.mode.value == PlayerMode.DJ) false
+                if (PlayerCore.mode.value == PlayerMode.DJ) true
                 else super.isCurrentMediaItemSeekable()
+
+            // Barre de la notification / de l'écran verrouillé / Bluetooth :
+            // le MÊME déplacement en fondu que la barre de l'appli. Avant,
+            // le seek allait droit à ExoPlayer — saut sec, sans transition
+            // (et en DJ, il visait la piste silencieuse).
+            private fun seekInCurrent(positionMs: Long) {
+                val d = getDuration()
+                if (d <= 0L || d == androidx.media3.common.C.TIME_UNSET) return
+                PlayerCore.seekToFractionSmooth(
+                    (positionMs.toDouble() / d).toFloat().coerceIn(0f, 1f)
+                )
+            }
+
+            override fun seekTo(positionMs: Long) = seekInCurrent(positionMs)
+
+            override fun seekTo(mediaItemIndex: Int, positionMs: Long) {
+                if (PlayerCore.mode.value == PlayerMode.DJ ||
+                    mediaItemIndex == currentMediaItemIndex
+                ) seekInCurrent(positionMs)
+                else super.seekTo(mediaItemIndex, positionMs)
+            }
 
             override fun seekToNext() {
                 PlayerCore.next()
@@ -263,7 +284,8 @@ class PlaybackService : MediaSessionService() {
                         Player.COMMAND_SEEK_TO_NEXT,
                         Player.COMMAND_SEEK_TO_PREVIOUS,
                         Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM,
-                        Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM
+                        Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM,
+                        Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM
                     )
                     .build()
 

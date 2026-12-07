@@ -1496,6 +1496,10 @@ class DjMixer(private val context: Context, private val listener: Listener) {
          * le passage entier — sinon la barre repartirait de zéro.
          */
         var progressFrom = 0f
+        /** Début du passage tel que la barre le montre (0 %) : l'ancre
+         *  quand le deck a été rouvert plus loin (déplacement), sinon son
+         *  départ. Un déplacement vise une fraction de CE passage. */
+        var passageStartMs = 0L
             private set
 
         var startedAtFrame = 0L
@@ -1815,6 +1819,7 @@ class DjMixer(private val context: Context, private val listener: Listener) {
                 ((startMs - anchor).toFloat() / (end - anchor))
                     .coerceIn(0f, 0.98f)
             else 0f
+            passageStartMs = if (progressFrom > 0f) anchor else startMs
             // Au-delà de la fin logique, la musique CONTINUE sous le fondu
             // de sortie (16 s de marge : une boucle de 8 temps à 60 BPM et
             // le débord du fondu). La boucle de sortie ne sert plus qu'en
@@ -2613,7 +2618,10 @@ class DjMixer(private val context: Context, private val listener: Listener) {
                         // gagne — un saut en attente aussi s'efface.
                         if (opening) openGen++
                         pendingJump = -1
-                        val from = a.startMs
+                        // Même repère que la barre (progressFrom) : après
+                        // un premier déplacement, startMs n'est plus le
+                        // début du passage et la cible tombait à côté.
+                        val from = a.passageStartMs
                         val to = a.logicalEndMs
                         val at = from + ((to - from) * ps).toLong()
                         opening = true
