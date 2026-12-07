@@ -63,4 +63,12 @@ class PlayHistoryTest {
         // Et le malus reste borné à 1
         assertTrue(PlayHistory.overplayPenalty("test://hot") <= 1f)
     }
+
+    @Test
+    fun `seuil d ecoute - 30 s, la moitie d un morceau court, 5 s au moins`() {
+        assertEquals(30_000L, PlayHistory.listenThresholdMs(240_000L))
+        assertEquals(30_000L, PlayHistory.listenThresholdMs(0L))
+        assertEquals(20_000L, PlayHistory.listenThresholdMs(40_000L))
+        assertEquals(5_000L, PlayHistory.listenThresholdMs(6_000L))
+    }
 }

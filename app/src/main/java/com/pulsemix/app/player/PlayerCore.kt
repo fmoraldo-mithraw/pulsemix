@@ -662,6 +662,7 @@ object PlayerCore {
         // Ticker de progression pour les modes ExoPlayer
         ticker = object : Runnable {
             override fun run() {
+                trackListening()
                 if (mode.value != PlayerMode.DJ) {
                     val d = exo.duration
                     if (d > 0) progress.value =
@@ -3618,6 +3619,39 @@ object PlayerCore {
         try {
             com.pulsemix.app.widget.PulseWidgets.refresh(appContext)
         } catch (_: Exception) {
+        }
+    }
+
+    // Comptage des lectures : temps RÉELLEMENT écouté du morceau en cours
+    private var listenUri: String? = null
+    private var listenMs = 0L
+    private var listenAt = 0L
+    private var listenCounted = false
+
+    /**
+     * Appelé à chaque tick (~500 ms) : cumule le temps de lecture effective
+     * du morceau en cours et compte UNE lecture au seuil
+     * ([com.pulsemix.app.data.PlayHistory.listenThresholdMs]).
+     */
+    private fun trackListening() {
+        val now = android.os.SystemClock.elapsedRealtime()
+        val t = currentTrack.value
+        val uri = t?.uri
+        if (uri != listenUri) {
+            listenUri = uri
+            listenMs = 0L
+            listenCounted = false
+            listenAt = now
+            return
+        }
+        val dt = now - listenAt
+        listenAt = now
+        if (uri == null || listenCounted || !isPlaying.value) return
+        // Pause du tick (processus gelé, ticker endormi) : pas de rattrapage
+        listenMs += dt.coerceIn(0L, 2_000L)
+        if (listenMs >= com.pulsemix.app.data.PlayHistory.listenThresholdMs(t.durationMs)) {
+            listenCounted = true
+            com.pulsemix.app.data.PlayHistory.recordPlay(uri)
         }
     }
 

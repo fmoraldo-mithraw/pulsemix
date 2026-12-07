@@ -45,14 +45,14 @@ object PlayHistory {
     /** Rôle du dernier passage joué de [uri], null si jamais joué en DJ. */
     fun lastPassage(uri: String): String? = passages[uri]
 
+    /**
+     * Morceau DÉMARRÉ : date de passage (anti-répétition des mix). Ne
+     * compte PAS une lecture — voir [recordPlay].
+     */
     fun record(uri: String) {
         val now = System.currentTimeMillis()
         map[uri] = now
         prefs?.edit()?.putLong(uri, now)?.apply()
-        val n = (counts[uri] ?: 0) + 1
-        counts[uri] = n
-        countPrefs?.edit()?.putInt(uri, n)?.apply()
-        avgCache = -1f
         if (map.size > MAX) {
             val oldest = map.entries.sortedBy { it.value }.take(map.size - MAX + 40)
             val editor = prefs?.edit()
@@ -67,6 +67,32 @@ object PlayHistory {
             pEditor?.apply()
         }
     }
+
+    /**
+     * Lecture VRAIMENT écoutée (seuil d'écoute atteint, voir PlayerCore) :
+     * +1 au compteur. Avant, chaque démarrage comptait — reprise auto dans
+     * la voiture, morceau zappé au bout de 2 s — et les « plus joués »
+     * ne ressemblaient pas à ce qu'on écoute.
+     */
+    fun recordPlay(uri: String) {
+        val n = (counts[uri] ?: 0) + 1
+        counts[uri] = n
+        countPrefs?.edit()?.putInt(uri, n)?.apply()
+        avgCache = -1f
+    }
+
+    /** Remet tous les compteurs de lecture à zéro (statistiques). */
+    fun resetCounts() {
+        counts.clear()
+        countPrefs?.edit()?.clear()?.apply()
+        avgCache = -1f
+    }
+
+    /** Durée d'écoute qui compte une lecture : 30 s, ou la moitié d'un
+     *  morceau plus court. Fonction PURE. */
+    fun listenThresholdMs(durationMs: Long): Long =
+        if (durationMs <= 0L) 30_000L
+        else minOf(30_000L, (durationMs / 2).coerceAtLeast(5_000L))
 
     /** Nombre de lectures du morceau (0 si jamais joué). */
     fun count(uri: String): Int = counts[uri] ?: 0

@@ -21,6 +21,9 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -49,7 +52,23 @@ fun StatsScreen(
 ) {
     BackHandler { onBack() }
     val tracks by vm.tracks.collectAsStateWithLifecycle()
-    val stats = remember(tracks) { computeStats(tracks) }
+    var resetGen by remember { mutableStateOf(0) }
+    var confirmReset by remember { mutableStateOf(false) }
+    val stats = remember(tracks, resetGen) { computeStats(tracks) }
+    if (confirmReset) {
+        ConfirmBatchDialog(
+            title = "Remettre les compteurs à zéro ?",
+            message = "Les nombres de lectures de tous les morceaux repartent de " +
+                "zéro. Les morceaux, playlists et réglages ne bougent pas.",
+            confirmLabel = "Remettre à zéro",
+            onConfirm = {
+                PlayHistory.resetCounts()
+                resetGen++
+                confirmReset = false
+            },
+            onDismiss = { confirmReset = false }
+        )
+    }
 
     Column(
         Modifier
@@ -110,6 +129,11 @@ fun StatsScreen(
 
         // --------------------------------------------------- tops de lecture
         Text("Les plus joués", style = MaterialTheme.typography.titleMedium)
+        Text(
+            "Une lecture compte après 30 s d'écoute (la moitié d'un morceau plus court).",
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f)
+        )
         Spacer(Modifier.height(4.dp))
         if (stats.topTracks.isEmpty()) {
             Text(
@@ -140,6 +164,11 @@ fun StatsScreen(
                         modifier = Modifier.padding(start = 8.dp)
                     )
                 }
+            }
+        }
+        if (stats.topTracks.isNotEmpty()) {
+            TextButton(onClick = { confirmReset = true }) {
+                Text("Remettre les compteurs à zéro", color = MaterialTheme.colorScheme.error)
             }
         }
         if (stats.topArtists.isNotEmpty()) {
