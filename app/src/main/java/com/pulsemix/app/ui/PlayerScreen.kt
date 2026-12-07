@@ -1,7 +1,9 @@
 package com.pulsemix.app.ui
 
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -45,6 +47,7 @@ import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.ThumbDown
 import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.PlaylistAdd
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.DragHandle
@@ -109,7 +112,7 @@ import com.pulsemix.app.library.Lyrics
 import com.pulsemix.app.mix.MixEngine
 import com.pulsemix.app.player.PlayerMode
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
 fun PlayerScreen(
     vm: PlayerViewModel,
@@ -803,6 +806,40 @@ fun PlayerScreen(
     if (showQueueSheet) {
         val queue by vm.queue.collectAsStateWithLifecycle()
         var showSavePlaylist by remember { mutableStateOf(false) }
+        var confirmClear by remember { mutableStateOf(false) }
+        // Sélection multiple (appui long) : rangs dans la file
+        var qSelected by remember { mutableStateOf(setOf<Int>()) }
+        var qAddTo by remember { mutableStateOf(false) }
+        // La file a changé (morceau retiré, ajouté) : on repart à zéro
+        LaunchedEffect(queue) { qSelected = qSelected.filter { it in queue.indices }.toSet() }
+        if (confirmClear) {
+            ConfirmBatchDialog(
+                title = "Vider la file ?",
+                message = "La lecture s'arrête et les ${queue.size} morceaux sont " +
+                    "retirés de la file. La bibliothèque et les playlists ne bougent pas.",
+                confirmLabel = "Vider",
+                onConfirm = {
+                    vm.clearQueue()
+                    qSelected = emptySet()
+                    confirmClear = false
+                },
+                onDismiss = { confirmClear = false }
+            )
+        }
+        if (qAddTo) {
+            val playlists by vm.playlists.collectAsStateWithLifecycle()
+            val picked = qSelected.sorted().mapNotNull { queue.getOrNull(it) }
+            AddToPlaylistDialog(
+                count = picked.size,
+                playlists = playlists,
+                onPick = { name ->
+                    vm.addToPlaylist(name, picked)
+                    qAddTo = false
+                    qSelected = emptySet()
+                },
+                onDismiss = { qAddTo = false }
+            )
+        }
         ModalBottomSheet(onDismissRequest = { showQueueSheet = false }) {
             Column(Modifier.padding(horizontal = 20.dp, vertical = 8.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -816,7 +853,34 @@ fun PlayerScreen(
                         TextButton(onClick = { showSavePlaylist = true }) {
                             Text("Enregistrer…")
                         }
+                        TextButton(onClick = { confirmClear = true }) {
+                            Text("Vider", color = MaterialTheme.colorScheme.error)
+                        }
                     }
+                }
+                if (qSelected.isNotEmpty()) {
+                    androidx.activity.compose.BackHandler { qSelected = emptySet() }
+                    SelectionBar(
+                        count = qSelected.size,
+                        total = queue.size,
+                        onClose = { qSelected = emptySet() },
+                        onSelectAll = { qSelected = queue.indices.toSet() },
+                        actions = listOf(
+                            SelectionAction(
+                                "En playlist…",
+                                Icons.Rounded.PlaylistAdd
+                            ) { qAddTo = true },
+                            SelectionAction(
+                                "Retirer de la file",
+                                Icons.Rounded.Delete,
+                                destructive = true
+                            ) {
+                                vm.removeFromQueue(qSelected)
+                                qSelected = emptySet()
+                            }
+                        )
+                    )
+                    Spacer(Modifier.height(6.dp))
                 }
                 if (showSavePlaylist) {
                     var name by remember { mutableStateOf("") }
@@ -915,15 +979,28 @@ fun PlayerScreen(
                             // Déjà passé : estompé, pour que l'œil trouve tout
                             // de suite où en est la lecture.
                             val played = currentIndex >= 0 && i < currentIndex
+                            val qSel = i in qSelected
+                            val qSelecting = qSelected.isNotEmpty()
+                            val toggle = {
+                                qSelected = if (qSel) qSelected - i else qSelected + i
+                            }
                             Row(
                                 Modifier
                                     .fillMaxWidth()
-                                    .clickable(enabled = mode != PlayerMode.DJ) {
-                                        vm.playQueueItem(i)
+                                    .background(
+                                        if (qSel) MaterialTheme.colorScheme.primary.copy(alpha = 0.12f)
+                                        else Color.Transparent
+                                    )
+                                    .combinedClickable(
+                                        enabled = mode != PlayerMode.DJ,
+                                        onLongClick = toggle
+                                    ) {
+                                        if (qSelecting) toggle() else vm.playQueueItem(i)
                                     }
                                     .padding(vertical = 6.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
+                                if (qSelecting) SelectionCheck(qSel) { toggle() }
                                 Text(
                                     "${i + 1}.",
                                     style = MaterialTheme.typography.labelSmall,
@@ -950,7 +1027,7 @@ fun PlayerScreen(
                                             .copy(alpha = if (played) 0.35f else 0.6f)
                                     )
                                 }
-                                if (mode != PlayerMode.DJ) {
+                                if (mode != PlayerMode.DJ && !qSelecting) {
                                     // Poignée de réordonnancement : on la
                                     // tient et on glisse, la ligne échange sa
                                     // place à chaque rangée franchie. La

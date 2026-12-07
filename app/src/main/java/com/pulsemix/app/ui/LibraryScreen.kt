@@ -1,8 +1,10 @@
 package com.pulsemix.app.ui
 
 import android.net.Uri
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -22,8 +24,13 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.BarChart
+import androidx.compose.material.icons.rounded.Block
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.PlaylistAdd
+import androidx.compose.material.icons.rounded.PlaylistPlay
+import androidx.compose.material.icons.rounded.StarBorder
 import androidx.compose.material.icons.rounded.Label
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.PlayArrow
@@ -92,6 +99,10 @@ fun LibraryScreen(
     var compatOnly by rememberSaveable { mutableStateOf(false) }
     var failedOnly by rememberSaveable { mutableStateOf(false) }
     var optionsFor by remember { mutableStateOf<Track?>(null) }
+    // Sélection multiple (appui long) : URI des morceaux cochés
+    var selected by remember { mutableStateOf(setOf<String>()) }
+    var showAddTo by remember { mutableStateOf(false) }
+    var confirmDelete by remember { mutableStateOf(false) }
 
     // Sous-écrans : playlists, tags en ligne, import, statistiques (et ses
     // annexes tonalités/doublons) en ligne — la bibliothèque reste légère
@@ -436,14 +447,92 @@ fun LibraryScreen(
                 }
             }
             Spacer(Modifier.height(6.dp))
+            // ---------------------------------------- sélection multiple
+            // Morceaux disparus (supprimés, rescan) : retirés de la sélection
+            val picked = displayed.filter { it.uri in selected }
+            val selecting = selected.isNotEmpty()
+            BackHandler(enabled = selecting) { selected = emptySet() }
+            if (selecting) {
+                val allFav = picked.isNotEmpty() && picked.all { it.favorite }
+                val allExcl = picked.isNotEmpty() && picked.all { it.excluded }
+                SelectionBar(
+                    count = picked.size,
+                    total = displayed.size,
+                    onClose = { selected = emptySet() },
+                    onSelectAll = { selected = displayed.map { it.uri }.toSet() },
+                    actions = listOf(
+                        SelectionAction("Lire", Icons.Rounded.PlayArrow) {
+                            vm.playTracks(picked)
+                            selected = emptySet()
+                        },
+                        SelectionAction("Lire ensuite", Icons.Rounded.PlaylistPlay) {
+                            vm.playNext(picked)
+                            selected = emptySet()
+                        },
+                        SelectionAction("En playlist…", Icons.Rounded.PlaylistAdd) {
+                            showAddTo = true
+                        },
+                        SelectionAction(
+                            if (allFav) "Retirer des favoris" else "Favoris",
+                            if (allFav) Icons.Rounded.StarBorder else Icons.Rounded.Star
+                        ) { vm.setFavorite(picked, !allFav) },
+                        SelectionAction(
+                            if (allExcl) "Réintégrer aux mix" else "Exclure des mix",
+                            Icons.Rounded.Block
+                        ) { vm.setExcluded(picked, !allExcl) },
+                        SelectionAction("Supprimer", Icons.Rounded.Delete, destructive = true) {
+                            confirmDelete = true
+                        }
+                    )
+                )
+                Spacer(Modifier.height(6.dp))
+            }
+            if (showAddTo) {
+                val playlists by vm.playlists.collectAsStateWithLifecycle()
+                AddToPlaylistDialog(
+                    count = picked.size,
+                    playlists = playlists,
+                    onPick = { name ->
+                        vm.addToPlaylist(name, picked)
+                        showAddTo = false
+                        selected = emptySet()
+                    },
+                    onDismiss = { showAddTo = false }
+                )
+            }
+            if (confirmDelete) {
+                ConfirmBatchDialog(
+                    title = if (picked.size <= 1) "Supprimer 1 morceau ?"
+                    else "Supprimer ${picked.size} morceaux ?",
+                    message = "Les fichiers seront effacés du téléphone et de la " +
+                        "bibliothèque — c'est définitif.",
+                    confirmLabel = "Supprimer",
+                    onConfirm = {
+                        vm.deleteTracks(picked)
+                        confirmDelete = false
+                        selected = emptySet()
+                    },
+                    onDismiss = { confirmDelete = false }
+                )
+            }
             val maxEnergy = tracks.maxOfOrNull { it.energyPeak }?.takeIf { it > 0f } ?: 1f
             LazyColumn {
                 items(displayed, key = { it.uri }) { track ->
+                    val isSel = track.uri in selected
                     TrackRow(
                         track, maxEnergy,
                         // La file suit l'ordre affiché (tri + filtres)
-                        onClick = { vm.playTrack(track, displayed) },
-                        onMore = { optionsFor = track }
+                        onClick = {
+                            if (selecting) {
+                                selected = if (isSel) selected - track.uri else selected + track.uri
+                            } else vm.playTrack(track, displayed)
+                        },
+                        onLongClick = {
+                            selected = if (isSel) selected - track.uri else selected + track.uri
+                        },
+                        onMore = { optionsFor = track },
+                        selecting = selecting,
+                        isSelected = isSel
                     )
                     HorizontalDivider(color = MaterialTheme.colorScheme.surfaceVariant)
                 }
@@ -464,21 +553,30 @@ private fun camelotSortKey(camelot: String): Int {
     return n * 2 + if (camelot.last() == 'B') 1 else 0
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun TrackRow(
     track: Track,
     maxEnergy: Float,
     onClick: () -> Unit,
-    onMore: () -> Unit
+    onLongClick: () -> Unit,
+    onMore: () -> Unit,
+    selecting: Boolean,
+    isSelected: Boolean
 ) {
     val alpha = if (track.excluded) 0.4f else 1f
     Row(
         Modifier
             .fillMaxWidth()
-            .clickable(onClick = onClick)
+            .background(
+                if (isSelected) MaterialTheme.colorScheme.primary.copy(alpha = 0.12f)
+                else androidx.compose.ui.graphics.Color.Transparent
+            )
+            .combinedClickable(onClick = onClick, onLongClick = onLongClick)
             .padding(vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
+        if (selecting) SelectionCheck(isSelected, onClick)
         TrackArtwork(
             uri = track.uri,
             modifier = Modifier.size(44.dp),
@@ -551,7 +649,7 @@ private fun TrackRow(
                     )
             )
         }
-        IconButton(onClick = onMore) {
+        if (!selecting) IconButton(onClick = onMore) {
             Icon(
                 Icons.Rounded.MoreVert, "Options",
                 tint = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f)

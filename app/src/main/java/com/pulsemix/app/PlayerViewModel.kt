@@ -476,6 +476,72 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     fun setEq(bass: Float, mid: Float, treble: Float) = PlayerCore.setEq(bass, mid, treble)
     fun setSleepTimer(minutes: Int?) = PlayerCore.setSleepTimer(minutes)
     fun removeFromQueue(index: Int) = PlayerCore.removeFromQueue(index)
+    fun removeFromQueue(indices: Collection<Int>) = PlayerCore.removeFromQueue(indices)
+    fun clearQueue() = PlayerCore.clearQueue()
+
+    // ------------------------------------------------- sélection multiple
+
+    /** Favori pour tous (si l'un n'est pas favori), sinon retire le favori. */
+    fun setFavorite(list: List<Track>, on: Boolean) {
+        for (t in list) store.update(t.uri) { it.copy(favorite = on) }
+        viewModelScope.launch(Dispatchers.IO) { store.save() }
+    }
+
+    fun setExcluded(list: List<Track>, on: Boolean) {
+        for (t in list) store.update(t.uri) { it.copy(excluded = on) }
+        viewModelScope.launch(Dispatchers.IO) { store.save() }
+    }
+
+    /** Programme les morceaux juste après celui en cours, dans l'ordre. */
+    fun playNext(list: List<Track>) {
+        for (t in list.asReversed()) PlayerCore.playNext(t)
+    }
+
+    /** Ajoute des morceaux à la fin d'une playlist (créée au besoin),
+     *  sans doublon. */
+    fun addToPlaylist(name: String, list: List<Track>) {
+        val existing = com.pulsemix.app.data.PlaylistStore.playlists.value
+            .firstOrNull { it.name == name }?.uris.orEmpty()
+        val seen = existing.toHashSet()
+        val added = list.map { it.uri }.filter { seen.add(it) }
+        com.pulsemix.app.data.PlaylistStore.save(name, existing + added)
+    }
+
+    /** Supprime définitivement plusieurs morceaux (disque + bibliothèque). */
+    fun deleteTracks(list: List<Track>) {
+        for (t in list) PlayerCore.onTrackDeleted(t.uri)
+        viewModelScope.launch(Dispatchers.IO) {
+            for (t in list) {
+                try {
+                    android.provider.DocumentsContract.deleteDocument(
+                        getApplication<Application>().contentResolver,
+                        Uri.parse(t.uri)
+                    )
+                } catch (_: Exception) {
+                }
+                store.remove(t.uri)
+            }
+            store.save()
+        }
+    }
+
+    /** Lit plusieurs playlists à la suite, comme une seule file. */
+    fun playPlaylists(list: List<com.pulsemix.app.data.Playlist>) {
+        if (list.size == 1) return playPlaylist(list[0])
+        playPlaylist(
+            com.pulsemix.app.data.Playlist(
+                list.joinToString(" + ") { it.name }, list.flatMap { it.uris }
+            )
+        )
+    }
+
+    /** Fusionne plusieurs playlists en une nouvelle (sans doublon). */
+    fun mergePlaylists(name: String, list: List<com.pulsemix.app.data.Playlist>) =
+        com.pulsemix.app.data.PlaylistStore.save(name, list.flatMap { it.uris }.distinct())
+
+    fun deletePlaylists(names: Collection<String>) {
+        for (n in names) com.pulsemix.app.data.PlaylistStore.delete(n)
+    }
     fun playQueueItem(index: Int) = PlayerCore.playQueueItem(index)
     fun moveQueueItem(from: Int, to: Int) = PlayerCore.moveQueueItem(from, to)
 

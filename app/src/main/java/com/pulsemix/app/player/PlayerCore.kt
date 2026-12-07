@@ -3149,6 +3149,34 @@ object PlayerCore {
         persistState()
     }
 
+    /** Retire plusieurs éléments de la file (sélection multiple). Du plus
+     *  grand rang au plus petit : chaque retrait ne décale pas les suivants. */
+    fun removeFromQueue(indices: Collection<Int>) {
+        if (mode.value == PlayerMode.DJ) return
+        for (i in indices.distinct().sortedDescending()) removeFromQueue(i)
+    }
+
+    /** Vide la file en cours : lecture arrêtée, plus rien de programmé. */
+    fun clearQueue() {
+        if (!initialized) return
+        resetAutoNextForLaunch()
+        stopTail()
+        stopPlayback()
+        mixSpec = null
+        mode.value = PlayerMode.NORMAL
+        clearPlanState()
+        phaseStartIndices = emptyList()
+        queueTracks = emptyList()
+        try {
+            exo.clearMediaItems()
+        } catch (_: Exception) {
+        }
+        currentIndex.value = -1
+        currentTrack.value = null
+        nextTrack.value = null
+        persistState()
+    }
+
     /** Déplace un élément de la file (édition type playlist). */
     fun moveQueueItem(from: Int, to: Int) {
         if (mode.value == PlayerMode.DJ) return

@@ -3,7 +3,10 @@ package com.pulsemix.app.ui
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -26,6 +29,9 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.MergeType
+import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Mic
@@ -85,10 +91,53 @@ fun SubHeader(title: String, onBack: () -> Unit) {
  * exporter en M3U, supprimer. La création se fait depuis la file de lecture
  * (« Enregistrer… ») ou un résultat de recherche (« En playlist… »).
  */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun PlaylistsScreen(vm: PlayerViewModel, onBack: () -> Unit) {
-    BackHandler { onBack() }
+    // Sélection multiple (appui long) : noms des playlists cochées
+    var selected by remember { mutableStateOf(setOf<String>()) }
+    var confirmBatchDelete by remember { mutableStateOf(false) }
+    var showMerge by remember { mutableStateOf(false) }
+    BackHandler { if (selected.isNotEmpty()) selected = emptySet() else onBack() }
     val playlists by vm.playlists.collectAsStateWithLifecycle()
+    val picked = playlists.filter { it.name in selected }
+    if (confirmBatchDelete) {
+        ConfirmBatchDialog(
+            title = if (picked.size <= 1) "Supprimer 1 playlist ?"
+            else "Supprimer ${picked.size} playlists ?",
+            message = "C'est définitif. Les morceaux, eux, restent dans la bibliothèque.",
+            confirmLabel = "Supprimer",
+            onConfirm = {
+                vm.deletePlaylists(picked.map { it.name })
+                selected = emptySet()
+                confirmBatchDelete = false
+            },
+            onDismiss = { confirmBatchDelete = false }
+        )
+    }
+    if (showMerge) {
+        var mergeName by remember { mutableStateOf(picked.joinToString(" + ") { it.name }) }
+        AlertDialog(
+            onDismissRequest = { showMerge = false },
+            title = { Text("Fusionner ${picked.size} playlists") },
+            text = {
+                OutlinedTextField(
+                    value = mergeName,
+                    onValueChange = { mergeName = it },
+                    label = { Text("Nom de la nouvelle playlist") },
+                    singleLine = true
+                )
+            },
+            confirmButton = {
+                Button(enabled = mergeName.isNotBlank(), onClick = {
+                    vm.mergePlaylists(mergeName.trim(), picked)
+                    selected = emptySet()
+                    showMerge = false
+                }) { Text("Fusionner") }
+            },
+            dismissButton = { TextButton(onClick = { showMerge = false }) { Text("Annuler") } }
+        )
+    }
     // Suppression sur confirmation : un simple tap de croix effaçait la
     // playlist sans retour possible — action définitive, comme les morceaux.
     var deleteTarget by remember { mutableStateOf<String?>(null) }
@@ -170,7 +219,8 @@ fun PlaylistsScreen(vm: PlayerViewModel, onBack: () -> Unit) {
             )
         } else {
             Text(
-                "Appuie sur une playlist pour la charger comme file de lecture.",
+                "Appuie sur une playlist pour la charger comme file de lecture ; " +
+                    "appui long pour en sélectionner plusieurs.",
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f)
             )
@@ -193,17 +243,59 @@ fun PlaylistsScreen(vm: PlayerViewModel, onBack: () -> Unit) {
                 }
             }
             Spacer(Modifier.height(4.dp))
+            if (selected.isNotEmpty()) {
+                SelectionBar(
+                    count = picked.size,
+                    total = playlists.size,
+                    onClose = { selected = emptySet() },
+                    onSelectAll = { selected = playlists.map { it.name }.toSet() },
+                    actions = listOf(
+                        SelectionAction("Lire", Icons.Rounded.PlayArrow) {
+                            vm.playPlaylists(picked)
+                            selected = emptySet()
+                            onBack()
+                        },
+                        SelectionAction("Fusionner", Icons.Rounded.MergeType) {
+                            if (picked.size >= 2) showMerge = true
+                        },
+                        SelectionAction("Exporter m3u", Icons.Rounded.Share) {
+                            picked.forEach { vm.exportPlaylist(it) }
+                            selected = emptySet()
+                        },
+                        SelectionAction("Supprimer", Icons.Rounded.Delete, destructive = true) {
+                            confirmBatchDelete = true
+                        }
+                    )
+                )
+                Spacer(Modifier.height(4.dp))
+            }
             // weight : laisse la place à la section « Playlists
             // intelligentes » en bas, même avec une longue liste.
             LazyColumn(Modifier.weight(1f, fill = false)) {
                 items(playlists, key = { it.name }) { pl ->
+                    val isSel = pl.name in selected
+                    val selecting = selected.isNotEmpty()
+                    val toggle = {
+                        selected = if (isSel) selected - pl.name else selected + pl.name
+                    }
                     Row(
                         Modifier
                             .fillMaxWidth()
-                            .clickable { vm.playPlaylist(pl); onBack() }
+                            .background(
+                                if (isSel) MaterialTheme.colorScheme.primary.copy(alpha = 0.12f)
+                                else androidx.compose.ui.graphics.Color.Transparent
+                            )
+                            .combinedClickable(onLongClick = toggle) {
+                                if (selecting) toggle()
+                                else {
+                                    vm.playPlaylist(pl)
+                                    onBack()
+                                }
+                            }
                             .padding(vertical = 4.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
+                        if (selecting) SelectionCheck(isSel) { toggle() }
                         Column(Modifier.weight(1f)) {
                             Text(
                                 pl.name,
@@ -218,18 +310,20 @@ fun PlaylistsScreen(vm: PlayerViewModel, onBack: () -> Unit) {
                                     .copy(alpha = 0.6f)
                             )
                         }
-                        IconButton(onClick = { vm.playPlaylist(pl); onBack() }) {
-                            Icon(Icons.Rounded.PlayArrow, "Lire")
-                        }
-                        TextButton(onClick = {
-                            vm.exportPlaylist(pl)
-                        }) { Text("m3u") }
-                        IconButton(onClick = { deleteTarget = pl.name }) {
-                            Icon(
-                                Icons.Rounded.Close, "Supprimer",
-                                tint = MaterialTheme.colorScheme.onSurface
-                                    .copy(alpha = 0.5f)
-                            )
+                        if (!selecting) {
+                            IconButton(onClick = { vm.playPlaylist(pl); onBack() }) {
+                                Icon(Icons.Rounded.PlayArrow, "Lire")
+                            }
+                            TextButton(onClick = {
+                                vm.exportPlaylist(pl)
+                            }) { Text("m3u") }
+                            IconButton(onClick = { deleteTarget = pl.name }) {
+                                Icon(
+                                    Icons.Rounded.Close, "Supprimer",
+                                    tint = MaterialTheme.colorScheme.onSurface
+                                        .copy(alpha = 0.5f)
+                                )
+                            }
                         }
                     }
                     HorizontalDivider(color = MaterialTheme.colorScheme.surfaceVariant)
