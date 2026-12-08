@@ -105,6 +105,13 @@ object AlarmClock {
      *  que la notification du réveil est toujours là. */
     @Volatile private var ringActive = false
 
+    /** Heure (h, min) du réveil qui sonne, s'il vient de la liste des
+     *  réveils (null : agenda, ou inconnu). Gardée à travers « Répéter »,
+     *  effacée par « Arrêter ». Sert à « arrête le réveil de 7 h » : est-ce
+     *  CELUI qui sonne ? */
+    @Volatile var ringingTime: Pair<Int, Int>? = null
+        private set
+
     /** La file en cours est celle du réveil (lancée par [launchNow]) : à
      *  l'arrêt du réveil, c'est elle qu'on coupe. Faux dès que
      *  l'utilisateur lance autre chose (voir [onUserLaunch]) — « Arrêter »
@@ -202,8 +209,14 @@ object AlarmClock {
             // désactivé comme après une sonnerie normale, pas « manqué ».
             // (La sonnerie système, si elle sonne encore, continue jusqu'à
             // « Arrêter » : se déverrouiller ne vaut pas l'arrêter.)
-            LockedAlarms.consumeFired(context)?.let { (id, at) ->
+            LockedAlarms.consumeFired(context)?.let { fired ->
+                val id = fired.alarmId
+                val at = fired.at
                 p.edit().putLong(KEY_LAST_FIRED, at).apply()
+                // Agenda : l'événement a sonné — sinon, dans sa marge de
+                // grâce, il resonnait (en musique) au déverrouillage, par-
+                // dessus la sonnerie système
+                fired.calKey?.let { CalendarAlarms.markFired(context, it, fired.calAt) }
                 val a = alarms.value.firstOrNull { it.id == id }
                 if (a != null && !a.repeating && a.enabled) {
                     alarms.value = alarms.value.map {
@@ -325,7 +338,9 @@ object AlarmClock {
             // musique joue, ou elle est en train d'être lancée. Une
             // notification oubliée depuis le matin ne compte pas.
             (ringActive && (
-                (ownsPlayback && PlayerCore.isPlaying.value) ||
+                // (voulue : une pause passagère de focus — l'Assistant qui
+                // écoute « arrête le réveil » — n'est pas un arrêt)
+                (ownsPlayback && PlayerCore.wantsToPlay) ||
                     android.os.SystemClock.elapsedRealtime() - lastLaunchAt < 2 * 60_000L
                 ))
 
@@ -539,7 +554,9 @@ object AlarmClock {
         LockedAlarms.remember(
             context, at, description,
             if (useCal) -1 else nextAlarm!!.first.id,
-            if (useCal) cal!!.source else nextAlarm!!.first.source
+            if (useCal) cal!!.source else nextAlarm!!.first.source,
+            if (useCal) cal!!.key else null,
+            if (useCal) cal!!.at else 0L
         )
         LockedAlarms.cancelLocked(context)
         // Vérification auprès du système : la prochaine alarme-réveil qu'il
@@ -615,6 +632,7 @@ object AlarmClock {
 
     /** Arrêter le réveil : musique coupée, notification retirée. */
     fun dismiss(context: Context) {
+        ringingTime = null
         stopRinging(context)
         AlarmService.cancelNotification(context)
         context.getSystemService(AlarmManager::class.java)
@@ -638,6 +656,7 @@ object AlarmClock {
         watchdogJob?.cancel()
         watchdogJob = null
         stopFallbackRingtone()
+        LockedAlarms.stop(context)
         try {
             // Seulement la musique du réveil : si l'utilisateur a lancé la
             // sienne entre-temps, « Arrêter » ne la coupe pas.
@@ -797,6 +816,7 @@ object AlarmClock {
         log("alarme reçue (${kind ?: "sans détail"})")
         val source: String
         val label: String
+        var ringTimeCandidate: Pair<Int, Int>? = null
         when (kind) {
             KIND_ALARM -> {
                 val id = intent.getIntExtra(EXTRA_ALARM_ID, -1)
@@ -811,6 +831,7 @@ object AlarmClock {
                 if (!a.repeating) updateAlarm(context, a.copy(enabled = false))
                 source = a.source
                 label = alarmLabel(a)
+                ringTimeCandidate = a.hour to a.minute
             }
             KIND_CALENDAR -> {
                 val key = intent.getStringExtra(EXTRA_KEY) ?: ""
@@ -887,6 +908,15 @@ object AlarmClock {
         ringSource = source
         ringLabel.value = label
         ringActive = true
+        when (kind) {
+            KIND_ALARM -> ringingTime = ringTimeCandidate
+            KIND_CALENDAR -> ringingTime = null
+            // Répétition : c'est le même réveil qui resonne
+        }
+        // La sonnerie système d'un redémarrage de nuit, si elle sonne
+        // encore, cède la place à la vraie (sinon deux sonneries, et
+        // « Arrêter » ne coupait que celle-ci)
+        LockedAlarms.stop(context)
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
             .putString(KEY_RING_SOURCE, source)
             .putString(KEY_RING_LABEL, label)

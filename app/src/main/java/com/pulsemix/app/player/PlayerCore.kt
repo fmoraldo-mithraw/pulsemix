@@ -549,10 +549,19 @@ object PlayerCore {
                 prevDjUri = currentTrack.value?.uri
                 currentTrack.value = track
                 currentPhase.value = phaseIndex
-                // Le plan ne contient jamais deux fois la même chanson
-                // (dedupePlan) : l'URI suffit à situer le morceau.
-                currentIndex.value = queue.value.indexOfFirst { it.uri == track.uri }
-                nextTrack.value = djNextAfter(track.uri)
+                // Un enchaînement de set peut reprendre des morceaux déjà
+                // joués (petite bibliothèque) : l'occurrence retenue est la
+                // plus proche du morceau suivant l'ancien rang — pas la
+                // première, déjà passée.
+                val q = queue.value
+                val prevIdx = currentIndex.value
+                val hits = q.indices.filter { q[it].uri == track.uri }
+                val idx = if (hits.isEmpty()) -1
+                else hits.minByOrNull { kotlin.math.abs(it - (prevIdx + 1)) } ?: hits.first()
+                currentIndex.value = idx
+                nextTrack.value = djNextAfter(
+                    track.uri, if (idx >= 0) hits.indexOf(idx) else 0
+                )
                 recordHistory(track.uri)
                 // Mémoire de set : chaque morceau annoncé rejoint le journal
                 // avec son décalage depuis le début du set. Pas en mode
@@ -3748,12 +3757,15 @@ object PlayerCore {
     // -------------------------------------------------------------- interne
 
     /** Morceau qui suivra `uri` dans le plan DJ (mêmes filtres que le moteur). */
-    private fun djNextAfter(uri: String): Track? {
+    /** Morceau qui suit la [occurrence]-ième (0 = première) apparition de
+     *  [uri] dans le plan DJ. */
+    private fun djNextAfter(uri: String, occurrence: Int = 0): Track? {
         val flat = plan?.phases?.flatMap { ph ->
             ph.tracks.filter { it.analyzed && it.bpm > 0f }
         } ?: return null
-        val i = flat.indexOfFirst { it.uri == uri }
-        return if (i >= 0) flat.getOrNull(i + 1) else null
+        val hits = flat.indices.filter { flat[it].uri == uri }
+        val i = hits.getOrNull(occurrence) ?: hits.firstOrNull() ?: return null
+        return flat.getOrNull(i + 1)
     }
 
     private fun updateFromExo() {
@@ -3948,6 +3960,11 @@ object PlayerCore {
     /** Vrai pendant que [AlarmClock] lance sa lecture : les lancements de
      *  cette fenêtre ne rendent pas le canal média (cf. resetAutoNextForLaunch). */
     @Volatile internal var alarmLaunching = false
+
+    /** La lecture est voulue (lecteur en marche, ou seulement suspendu
+     *  par une perte de focus passagère : Assistant, appel). Fil principal. */
+    internal val wantsToPlay: Boolean
+        get() = initialized && (isPlaying.value || exo.playWhenReady)
 
     /** Lancement fait par PlayerCore lui-même (enchaînement automatique
      *  d'un mix) : ce n'est pas l'utilisateur qui reprend la main. */

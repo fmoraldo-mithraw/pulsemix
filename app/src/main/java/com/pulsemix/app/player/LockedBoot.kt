@@ -42,6 +42,15 @@ object LockedAlarms {
     private const val KEY_LABEL = "label"
     private const val KEY_ALARM_ID = "alarmId"
     private const val KEY_SOURCE = "source"
+    /** Agenda : clé et heure de l'événement (pour le marquer « sonné »). */
+    private const val KEY_CAL_KEY = "calKey"
+    private const val KEY_CAL_AT = "calAt"
+    private const val KEY_FIRED_CAL_KEY = "firedCalKey"
+    private const val KEY_FIRED_CAL_AT = "firedCalAt"
+    private const val EXTRA_AT = "at"
+    private const val EXTRA_ID = "alarmId"
+    private const val EXTRA_SOURCE = "source"
+    private const val EXTRA_LABEL = "label"
     /** Sonnerie jouée avant déverrouillage : id du réveil (-1 = agenda). */
     private const val KEY_FIRED_ID = "firedId"
     private const val KEY_FIRED_AT = "firedAt"
@@ -62,10 +71,19 @@ object LockedAlarms {
     }
 
     /** Recopie la prochaine sonnerie (appelé par AlarmClock.schedule). */
-    fun remember(context: Context, at: Long, label: String, alarmId: Int, source: String) {
+    fun remember(
+        context: Context,
+        at: Long,
+        label: String,
+        alarmId: Int,
+        source: String,
+        calKey: String? = null,
+        calAt: Long = 0L
+    ) {
         try {
             prefs(context).edit().putLong(KEY_AT, at).putString(KEY_LABEL, label)
-                .putInt(KEY_ALARM_ID, alarmId).putString(KEY_SOURCE, source).apply()
+                .putInt(KEY_ALARM_ID, alarmId).putString(KEY_SOURCE, source)
+                .putString(KEY_CAL_KEY, calKey).putLong(KEY_CAL_AT, calAt).apply()
         } catch (_: Exception) {
         }
     }
@@ -73,25 +91,26 @@ object LockedAlarms {
     fun forget(context: Context) {
         try {
             prefs(context).edit().remove(KEY_AT).remove(KEY_LABEL)
-                .remove(KEY_ALARM_ID).remove(KEY_SOURCE).apply()
+                .remove(KEY_ALARM_ID).remove(KEY_SOURCE)
+                .remove(KEY_CAL_KEY).remove(KEY_CAL_AT).apply()
         } catch (_: Exception) {
         }
     }
 
-    /** Sonnerie recopiée, si elle est échue à l'instant (de 10 min avant
-     *  à 2 min après maintenant) : (id du réveil, source, titre). */
-    fun dueNow(context: Context): Triple<Int, String, String>? = try {
-        val p = prefs(context)
-        val at = p.getLong(KEY_AT, 0L)
+    /** Sonnerie portée par l'intent de l'alarme de secours, si elle est
+     *  échue à l'instant (de 10 min avant à 2 min après maintenant) : (id
+     *  du réveil, source, titre). Lue dans l'INTENT, figé à l'armement :
+     *  les prefs, elles, ont pu être réécrites entre-temps par le
+     *  ré-armement normal (sur la sonnerie de DEMAIN). */
+    fun dueFrom(intent: Intent): Triple<Int, String, String>? {
+        val at = intent.getLongExtra(EXTRA_AT, 0L)
         val now = System.currentTimeMillis()
-        if (at <= 0L || at < now - 10 * 60_000L || at > now + 2 * 60_000L) null
-        else Triple(
-            p.getInt(KEY_ALARM_ID, -1),
-            p.getString(KEY_SOURCE, null) ?: "mix:douce",
-            p.getString(KEY_LABEL, null) ?: "Réveil PulseMix"
+        if (at <= 0L || at < now - 10 * 60_000L || at > now + 2 * 60_000L) return null
+        return Triple(
+            intent.getIntExtra(EXTRA_ID, -1),
+            intent.getStringExtra(EXTRA_SOURCE) ?: "mix:douce",
+            intent.getStringExtra(EXTRA_LABEL) ?: "Réveil PulseMix"
         )
-    } catch (_: Exception) {
-        null
     }
 
     /**
@@ -100,23 +119,32 @@ object LockedAlarms {
      * réveil unique qui a sonné ainsi (sinon il resonnait le lendemain) et
      * à ne pas le compter comme manqué.
      */
-    fun consumeFired(context: Context): Pair<Int, Long>? = try {
+    class Fired(val alarmId: Int, val at: Long, val calKey: String?, val calAt: Long)
+
+    fun consumeFired(context: Context): Fired? = try {
         val p = prefs(context)
         val at = p.getLong(KEY_FIRED_AT, 0L)
         if (at <= 0L) null
         else {
-            val id = p.getInt(KEY_FIRED_ID, -1)
-            p.edit().remove(KEY_FIRED_AT).remove(KEY_FIRED_ID).apply()
-            id to at
+            val f = Fired(
+                p.getInt(KEY_FIRED_ID, -1), at,
+                p.getString(KEY_FIRED_CAL_KEY, null), p.getLong(KEY_FIRED_CAL_AT, 0L)
+            )
+            p.edit().remove(KEY_FIRED_AT).remove(KEY_FIRED_ID)
+                .remove(KEY_FIRED_CAL_KEY).remove(KEY_FIRED_CAL_AT).apply()
+            f
         }
     } catch (_: Exception) {
         null
     }
 
-    private fun pending(context: Context): PendingIntent =
+    /** Les extras ne comptent pas dans l'identité d'un PendingIntent :
+     *  cancelLocked (sans extras) annule bien celui armé avec. */
+    private fun pending(context: Context, extras: Intent.() -> Unit = {}): PendingIntent =
         PendingIntent.getBroadcast(
             context, REQ_LOCKED,
-            Intent(context, LockedAlarmReceiver::class.java).setAction(ACTION_LOCKED_FIRE),
+            Intent(context, LockedAlarmReceiver::class.java).setAction(ACTION_LOCKED_FIRE)
+                .apply(extras),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
@@ -142,10 +170,16 @@ object LockedAlarms {
         if (at <= 0L || at < now - 10 * 60_000L) return
         val am = context.getSystemService(AlarmManager::class.java) ?: return
         val trigger = maxOf(at, now + 1_000L)
+        val pi = pending(context) {
+            putExtra(EXTRA_AT, at)
+            putExtra(EXTRA_ID, p.getInt(KEY_ALARM_ID, -1))
+            putExtra(EXTRA_SOURCE, p.getString(KEY_SOURCE, null))
+            putExtra(EXTRA_LABEL, p.getString(KEY_LABEL, null))
+        }
         try {
-            am.setAlarmClock(AlarmManager.AlarmClockInfo(trigger, null), pending(context))
+            am.setAlarmClock(AlarmManager.AlarmClockInfo(trigger, null), pi)
         } catch (_: SecurityException) {
-            am.setWindow(AlarmManager.RTC_WAKEUP, trigger, 60_000L, pending(context))
+            am.setWindow(AlarmManager.RTC_WAKEUP, trigger, 60_000L, pi)
         } catch (_: Exception) {
         }
     }
@@ -192,7 +226,9 @@ object LockedAlarms {
         try {
             val p = prefs(context)
             p.edit().putLong(KEY_FIRED_AT, p.getLong(KEY_AT, System.currentTimeMillis()))
-                .putInt(KEY_FIRED_ID, p.getInt(KEY_ALARM_ID, -1)).apply()
+                .putInt(KEY_FIRED_ID, p.getInt(KEY_ALARM_ID, -1))
+                .putString(KEY_FIRED_CAL_KEY, p.getString(KEY_CAL_KEY, null))
+                .putLong(KEY_FIRED_CAL_AT, p.getLong(KEY_CAL_AT, 0L)).apply()
         } catch (_: Exception) {
         }
         val uris = listOfNotNull(
@@ -289,7 +325,7 @@ class LockedAlarmReceiver : BroadcastReceiver() {
         // Déverrouillé entre-temps, mais cette alarme de secours n'a pas été
         // annulée : le réveil normal n'a pas (encore) été ré-armé — c'est
         // lui qui sonne, avec sa musique, plutôt que rien.
-        val due = LockedAlarms.dueNow(context) ?: return
+        val due = LockedAlarms.dueFrom(intent) ?: return
         com.pulsemix.app.Graph.init(context)
         val result = goAsync()
         val done = java.util.concurrent.atomic.AtomicBoolean(false)

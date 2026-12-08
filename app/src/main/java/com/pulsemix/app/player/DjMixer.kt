@@ -950,11 +950,13 @@ class DjMixer(private val context: Context, private val listener: Listener) {
                 ?: com.pulsemix.app.mix.GenreClassifier.infer(t)
             val club = PRO_GENRES.containsMatchIn(genre)
             val nonClub = NON_PRO_GENRES.containsMatchIn(genre)
-            // Un mot « non club » écarte le morceau (Electroacoustic,
-            // Electro Swing reste club)… sauf style de club sans ambiguïté
-            // (« Classic House », « Ambient Techno » sont du club)
+            // Style de club sans ambiguïté : club (« Classic House »,
+            // « Ambient Techno », « Soulful House »)
             if (club && (!nonClub || CLUB_CORE.containsMatchIn(genre))) return true
-            if (nonClub) return false
+            // Rien que du « non club » : acoustique, jazz, folk…
+            if (nonClub && !club) return false
+            // Les deux à la fois (« Disco Classics », « Disco Soul »,
+            // « Electroacoustic ») ou aucun : le tempo et l'énergie décident
             return t.bpm >= PRO_MIN_BPM && t.energyMean >= ENERGETIC_MIN
         }
 

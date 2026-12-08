@@ -129,23 +129,23 @@ internal class SwapFx(
         val rb = rollBuf ?: return
         if (gf >= rollStart) {
             val t = gf - rollStart
+            // Après le « 1 », le sortant est coupé : il se tait de lui-même,
+            // en 10 ms (même courbe que la coupe de A), capture ou boucle.
+            // Il comptait sur le gain nul du fondu — fader manuel tenu, le
+            // roll au huitième de temps tournait sans fin.
+            val cut = if (gf >= swapF) DjMixer.swapCutGainA(gf - swapF) else 1f
             if (t < beatI) {
                 rb[t.toInt() * 2] = outL
                 rb[t.toInt() * 2 + 1] = outR
                 // Le direct s'efface sur ses dernières frames : la boucle
                 // repart de zéro (fenêtre), sans saut.
-                val w = min(1f, (beatI - 1 - t).toFloat() / DjMixer.ROLL_EDGE_FRAMES)
+                val w = cut * min(1f, (beatI - 1 - t).toFloat() / DjMixer.ROLL_EDGE_FRAMES)
                 outL *= w
                 outR *= w
             } else {
                 val len = DjMixer.rollLoopFrames((swapF - gf).toDouble() / beat, beatI)
                 val pos = ((t % beatI) % len).toInt()
-                var w = min(1f, min(pos, len - 1 - pos).toFloat() / DjMixer.ROLL_EDGE_FRAMES)
-                // Après le « 1 », le sortant est coupé : la boucle se tait
-                // d'elle-même, en 10 ms (même courbe que la coupe de A). Elle
-                // comptait sur le gain nul du fondu — fader manuel tenu, le
-                // roll au huitième de temps tournait sans fin.
-                if (gf >= swapF) w *= DjMixer.swapCutGainA(gf - swapF)
+                val w = cut * min(1f, min(pos, len - 1 - pos).toFloat() / DjMixer.ROLL_EDGE_FRAMES)
                 outL = rb[pos * 2] * w
                 outR = rb[pos * 2 + 1] * w
             }
