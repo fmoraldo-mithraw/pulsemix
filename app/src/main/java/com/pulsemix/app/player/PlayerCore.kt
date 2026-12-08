@@ -2150,8 +2150,18 @@ object PlayerCore {
         lagMs: Long,
         gone: () -> Boolean
     ): Boolean {
-        val target = player.currentPosition + residual + lagMs
-        if (target <= 0) return true
+        // Cible = position du DIRECT (+ latence d'amorçage), pas « position
+        // de la queue + résidu » : juste après un seek, la position lue de
+        // la queue est en avance du biais de lecture précoce (Bluetooth,
+        // ~200 ms) — le résidu, lui, en est corrigé, mais la position lue
+        // ne l'était pas. Chaque recalage dépassait donc la cible d'un
+        // biais entier (journal 17 : tous les déplacements recalés finissaient
+        // à −190/−200 ms, un bout du passage quitté sautait en plein fondu).
+        // Le direct joue depuis longtemps : sa position est juste.
+        // (Mêmes valeurs quand la lecture est stabilisée : direct =
+        // queue + résidu.)
+        val target = exo.currentPosition + lagMs
+        if (target <= 0 || residual == 0L) return true
         player.seekTo(target)
         return awaitTailAdvance(player, gone)
     }
