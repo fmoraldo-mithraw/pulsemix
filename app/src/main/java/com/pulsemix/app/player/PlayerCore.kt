@@ -3964,7 +3964,16 @@ object PlayerCore {
     /** La lecture est voulue (lecteur en marche, ou seulement suspendu
      *  par une perte de focus passagère : Assistant, appel). Fil principal. */
     internal val wantsToPlay: Boolean
-        get() = initialized && (isPlaying.value || exo.playWhenReady)
+        get() = initialized && (
+            isPlaying.value ||
+                // playWhenReady reste vrai en fin de file, après stop() ou
+                // une erreur : seul un lecteur prêt (ou en chargement) que
+                // le système fait taire compte
+                (exo.playWhenReady && (
+                    exo.playbackState == Player.STATE_READY ||
+                        exo.playbackState == Player.STATE_BUFFERING
+                    ))
+            )
 
     /** Lancement fait par PlayerCore lui-même (enchaînement automatique
      *  d'un mix) : ce n'est pas l'utilisateur qui reprend la main. */

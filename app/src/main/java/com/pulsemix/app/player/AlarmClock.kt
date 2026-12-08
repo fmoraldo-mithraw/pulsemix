@@ -112,6 +112,10 @@ object AlarmClock {
     @Volatile var ringingTime: Pair<Int, Int>? = null
         private set
 
+    /** [ringingTime] d'une sonnerie d'agenda : aucune heure de réveil ne
+     *  lui correspond — « arrête le réveil de 18 h » vise alors 18 h. */
+    val CALENDAR_RING = -1 to -1
+
     /** La file en cours est celle du réveil (lancée par [launchNow]) : à
      *  l'arrêt du réveil, c'est elle qu'on coupe. Faux dès que
      *  l'utilisateur lance autre chose (voir [onUserLaunch]) — « Arrêter »
@@ -872,6 +876,11 @@ object AlarmClock {
                 // muet derrière une musique repassée en média (au plancher).
                 log("un réveil sonne déjà : sa musique continue, le son remonte")
                 ringLabel.value = label
+                // C'est désormais CE réveil qui sonne (arrêt vocal ciblé)
+                when (kind) {
+                    KIND_ALARM -> ringingTime = ringTimeCandidate
+                    KIND_CALENDAR -> ringingTime = CALENDAR_RING
+                }
                 AlarmService.postNotification(context)
                 val useAlarm = try {
                     chooseChannel(context)
@@ -910,7 +919,7 @@ object AlarmClock {
         ringActive = true
         when (kind) {
             KIND_ALARM -> ringingTime = ringTimeCandidate
-            KIND_CALENDAR -> ringingTime = null
+            KIND_CALENDAR -> ringingTime = CALENDAR_RING
             // Répétition : c'est le même réveil qui resonne
         }
         // La sonnerie système d'un redémarrage de nuit, si elle sonne
