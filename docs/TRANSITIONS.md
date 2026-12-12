@@ -3,12 +3,13 @@
 Ce document décrit **toutes** les transitions sonores de l'application :
 qui les déclenche, comment elles sont réalisées techniquement, dans quels
 cas elles s'appliquent, et où sont leurs limites. Il est écrit à partir du
-code (`player/PlayerCore.kt`, `player/DjMixer.kt`, `player/PlaybackService.kt`,
-`player/AlarmClock.kt`, `mix/MixEngine.kt`) et sert de référence : quand le
+code (`player/PlayerCore.kt`, `player/DeckEngine.kt`, `player/DjMixer.kt`,
+`player/PlaybackService.kt`, `player/AlarmClock.kt`, `mix/MixEngine.kt`) et sert de référence : quand le
 comportement change, ce fichier doit changer avec.
 
 Les sections finales listent les anomalies relevées par la première
-relecture (§7) et les améliorations qui en ont découlé (§8).
+relecture (§7), les améliorations qui en ont découlé (§8) et la refonte du
+moteur de fondu des modes ExoPlayer (§9).
 
 ---
 
@@ -33,6 +34,9 @@ Deux principes valent partout :
 - **Deux sources sonnent réellement ensemble.** Un fondu croisé n'est jamais
   un fondu vers le silence suivi d'une montée : le morceau sortant continue
   pendant que l'entrant arrive.
+- **Un son qui s'entend ne change jamais de lecteur.** Le morceau sortant
+  finit là où il jouait, sans y être touché ; c'est l'entrant qui démarre
+  ailleurs, depuis le silence (§2.1, et un seul flux de sortie en DJ, §3).
 - **Un geste prime toujours sur l'automatisme.** Suivant, précédent,
   déplacement dans le morceau, nouveau lancement : ce qui attendait est
   appliqué ou jeté, mais jamais rejoué *par-dessus* le geste.
@@ -41,38 +45,73 @@ Deux principes valent partout :
 
 ## 2. Modes ExoPlayer (NORMAL, DOUCE, MIX) : le fondu croisé « deux platines »
 
-### 2.1 Principe
+### 2.1 Principe : un son qui s'entend ne change jamais de lecteur
 
-Un ExoPlayer ne peut pas se superposer à lui-même. Le fondu croisé confie
-donc **la fin du morceau en cours à un second lecteur** (la *queue*,
-`exoTail`), qui la prolonge en s'effaçant, pendant que le lecteur principal
-(`exo`) part au morceau suivant et monte depuis le silence. Le second
-lecteur :
+Un ExoPlayer ne peut pas se superposer à lui-même : un fondu croisé demande
+deux lecteurs. PulseMix en a donc **deux, identiques et permanents** — les
+*platines* A et B (`ExoDeck`), pilotées par un moteur pur (`DeckEngine`,
+sans dépendance Android, testé en JVM). À tout instant :
 
-- n'a **pas le focus audio** (il est déjà tenu par le principal — le
-  redemander couperait le son) ;
-- n'a ni file ni session média : il ne fait que tenir la queue ;
-- porte **son propre égaliseur**, créé au pré-armement (loin de l'instant
-  de la bascule, où l'insertion d'un AudioEffect pouvait cliquer) : copie
-  du réglage de l'utilisateur, et support de l'échange de basses (§2.5).
+- l'une est **active** (`PlayerCore.exo`) : elle porte la file, la
+  répétition et l'ordre aléatoire, le focus audio, les écouteurs du lecteur
+  et la session média ;
+- l'autre est la **réserve** : vide, ou chargée d'avance (§2.3).
 
-Les deux lecteurs sont construits avec un **tampon de sortie de ~2 s** (au
-lieu des 250-750 ms par défaut de media3) : c'est le temps dont dispose le
-décodeur quand une autre application accapare le CPU. La vitesse du
-**principal** passe par l'AudioTrack (`setPlaybackParams`) : appliquée au
-son déjà en tampon, elle prend effet en quelques dizaines de millisecondes,
-le cran de vitesse manuel reste instantané. La **queue**, elle, reste en
-vitesse **logicielle** : media3 documente la vitesse plateforme comme
-« moins fiable », et le journal 9 l'a confirmé — la position rapportée de la
-queue partait d'environ une seconde à chaque glissement (48 → 787 ms,
-74 → 1146 ms), et une queue pré-alignée à −1 ms se retrouvait à 1,5 s à
-l'heure du fondu : bascule sèche à *chaque* transition. En logiciel, un
-changement de vitesse n'atteint la sortie qu'après la traversée du tampon
-(~2 s), mais la position rapportée en tient compte exactement (points de
-contrôle de media3) : les mesures de résidu sont justes, et l'alignement
-s'y adapte (§2.3, §2.4). La queue court toujours à la vitesse du principal
-(cran de vitesse compris) ; un changement de cran pendant un fondu ne
-l'atteint qu'avec ~2 s de retard.
+Une transition — fin de morceau ou geste — se déroule toujours ainsi :
+
+1. la cible (un élément de la file, à une position) est **chargée sur la
+   réserve**, muette et à l'arrêt ;
+2. prête, elle est **lancée, toujours muette** ;
+3. quand elle **sort réellement du son** (elle joue et sa position a avancé
+   d'au moins 40 ms : la sortie audio consomme ses échantillons), **les
+   rôles s'échangent** : la réserve devient l'active, l'ancienne active
+   devient la **sortante** ;
+4. deux rampes de volume : l'active monte, la sortante descend (§2.5) ;
+5. à zéro, la sortante est arrêtée et vidée : elle redevient la réserve.
+
+**La platine qui s'entend n'est jamais touchée** : pendant toute la
+transition elle continue exactement le flux qu'elle jouait — ni seek, ni
+changement de vitesse, ni rechargement ; seul son volume bouge. C'est
+l'invariant du moteur, et c'est lui qui rend saccades et décalages
+**impossibles par construction** à l'amorce d'un passage : il n'existe plus
+de raccord. Aucune position n'est comparée entre les deux platines, aucune
+horloge n'est recalée.
+
+> **Ce que cela remplace.** Jusqu'à la refonte, le fondu confiait la *fin
+> du morceau en cours* à un second lecteur (la « queue ») pendant que le
+> lecteur principal partait au morceau suivant. Il fallait donc raccorder
+> deux lecteurs indépendants sur le même son, à la milliseconde : latences
+> d'amorçage apprises par sortie, biais de lecture Bluetooth, seeks
+> compensés, glissements de vitesse, pont de bascule, bascule sèche au-delà
+> de 150 ms d'écart… Chaque correctif réduisait l'écart moyen sans pouvoir
+> l'annuler : un bout de son rejoué ou sauté restait possible à chaque
+> amorce de transition. Tout ce mécanisme a disparu, avec ses réglages
+> appris (effacés des préférences).
+
+Ce qui **suit la platine active** à l'instant de l'échange
+(`engineHost.onSwapped`), avant que les rampes ne partent — les deux
+platines jouent alors à niveau constant, rien n'y est urgent :
+
+- **la file** : recopiée autour du morceau que la nouvelle platine joue
+  déjà (`mirrorQueue` : ajout des éléments avant et après — simple
+  changement de timeline, sans discontinuité), avec la répétition et le
+  **même ordre aléatoire** ;
+- **le focus audio** : rendu par l'ancienne platine *sans la mettre en
+  pause*, puis pris par la nouvelle (dans cet ordre : le demander d'abord
+  enverrait une perte de focus à l'ancienne) ; mêmes attributs audio des
+  deux côtés, aucun tampon de sortie n'est vidé ;
+- **les écouteurs du lecteur** (`mainListener`) et les déclencheurs de fin
+  de morceau ;
+- **la session média et la notification** : `PlaybackService` passe la
+  session sur la nouvelle platine (`MediaSession.setPlayer`) — Bluetooth,
+  écran verrouillé et voiture pilotent toujours la platine active.
+
+Les deux platines sont construites à l'identique : **tampon de sortie de
+~2 s** (au lieu des 250-750 ms par défaut de media3 — le temps dont dispose
+le décodeur quand une autre application accapare le CPU), vitesse appliquée
+par l'AudioTrack (`setPlaybackParams` : le cran de vitesse manuel reste
+instantané), et **un égaliseur chacune, créé une fois pour toutes** : plus
+aucun AudioEffect n'est inséré ni retiré au moment d'un fondu.
 
 ### 2.2 Quand le fondu de fin de morceau se déclenche
 
@@ -86,184 +125,165 @@ et le réglage `CROSSFADE_MS` (3-15 s, 10 s par défaut) :
   fond plus « dans le vide » ;
 - point de départ du fondu : `fadeAt = end − CROSSFADE_MS − CROSSFADE_LEAD_MS`
   (`CROSSFADE_LEAD_MS` = 2 s de marge) ;
-- conditions : fondu activé, lecture en cours, **un morceau suivant existe**,
-  aucune queue déjà en vol, ce morceau n'a pas déjà eu son fondu
-  (`crossfadedFrom`), et le morceau est **plus long que la fenêtre + 3 s**
-  (un titre de 12 s ne part pas en fondu dès sa première seconde).
+- conditions (`autoFadeRemainMs`) : fondu activé, lecture en cours, **un
+  morceau à enchaîner**, aucune transition déjà en vol, ce morceau n'a pas
+  déjà eu son fondu (`crossfadedFrom`), et le morceau est **plus long que
+  la fenêtre + 3 s** (un titre de 12 s ne part pas en fondu dès sa première
+  seconde).
 
-Deux déclencheurs coexistent :
+Le morceau à enchaîner (`autoNextIndex`) est celui que la lecture jouerait
+d'elle-même : le suivant dans l'ordre de lecture (aléatoire et répétition
+de la liste compris), ou **le morceau lui-même en répétition du morceau**.
+
+Deux déclencheurs coexistent, avec les mêmes gardes :
 
 1. **Messages de timeline** (`PlayerMessage`, ancrés sur la position de
-   lecture) : livrés par le thread de lecture quand la lecture *atteint*
-   la position, écran allumé ou non. C'est le déclencheur principal. Ils
-   sont reprogrammés à chaque changement de morceau, quand la durée devient
-   connue (READY / timeline), après un seek, et à la reprise après pause.
-   Un **jeton de génération** invalide toute livraison périmée. Si la
-   position courante a **déjà dépassé** un point (geste qui pose la lecture
-   à moins de 12 s de la fin, plan greffé en fin de mix), le rappel est
-   tiré immédiatement.
-2. **Ticker de 500 ms** (Handler) : filet de sécurité, mêmes gardes. Il
-   peut être retardé de plusieurs secondes écran éteint — d'où les messages.
+   lecture de la platine active) : livrés par le thread de lecture quand la
+   lecture *atteint* la position, écran allumé ou non. C'est le déclencheur
+   principal. Ils sont reprogrammés à chaque changement de morceau ou de
+   platine, quand la durée devient connue (READY / timeline), après un
+   seek, et à la reprise après pause. Un **jeton de génération** invalide
+   toute livraison périmée. Si la position courante a **déjà dépassé** un
+   point, le rappel est tiré immédiatement.
+2. **Ticker de 500 ms** (Handler) : filet de sécurité. Il peut être retardé
+   de plusieurs secondes écran éteint — d'où les messages.
 
-Plancher « trop tard c'est trop tard » : sous
-`MIN_AUTO_CROSSFADE_REMAIN_MS` (4 s, ou moins aux petits réglages pour
-garder une fenêtre d'au moins 3 s), on ne lance plus de fondu ; ExoPlayer
-enchaîne alors sans blanc (gapless).
+Plancher : sous `MIN_AUTO_CROSSFADE_REMAIN_MS` (2 s) on ne lance plus de
+fondu, il n'aurait plus le temps d'exister ; ExoPlayer enchaîne alors sans
+blanc (gapless). Un déclenchement tardif n'a plus rien de dangereux : le
+fondu est borné par ce qu'il reste au sortant (§2.5), et si le morceau se
+termine avant que l'entrant ne sonne, la transition est abandonnée sans que
+rien n'ait été touché (§2.4).
 
-### 2.3 Le pré-armement, et l'alignement qui va avec
+### 2.3 Le pré-armement
 
-Une queue est **ouverte** sur le morceau en cours (`preparedTail`) dès que
-la fin approche : le ticker le fait dès que le reste du morceau passe sous
-`CROSSFADE + LEAD + 13 s` (≈ 25 s avant la fin), et le message de timeline
-au point `prearmAt` (6,5 s avant le fondu) sert de filet si le ticker a
-été retardé écran éteint.
+Dès que le reste du morceau passe sous `CROSSFADE + LEAD + 15 s`
+(`PREARM_AHEAD_MS`), le morceau suivant est **chargé sur la platine de
+réserve** (`DeckEngine.prearm`) : fichier ouvert, tampon rempli, à l'arrêt,
+muette. Le ticker s'en charge, et un message de timeline (7,5 s avant le
+fondu) sert de filet. À l'heure du fondu il ne reste qu'à la lancer :
+l'échange a lieu en quelques dizaines de millisecondes.
 
-**Elle est alors lancée muette et alignée sur le direct** (`alignPrepared`),
-et le pré-armement a lieu **~30 s avant le fondu** (`PREARM_AHEAD_MS`) :
-c'est le temps qu'il faut pour *lire juste*.
+Le pré-armement n'est qu'une **avance** : il n'aligne rien (il n'y a rien à
+aligner) et n'est pas indispensable — sans lui, la transition ouvre le
+fichier à ce moment-là, c'est tout. Il se refait de lui-même si la suite
+change (file remaniée, aléatoire, répétition), est abandonné si la lecture
+sort de la fenêtre (retour en arrière), à la pause, ou quand le fondu est
+désactivé ; un chargement en échec n'est pas retenté en boucle. Un geste
+qui vise le même morceau (un « suivant » dans les dernières secondes)
+profite de la platine pré-armée.
 
-**Lecture précoce, lecture stabilisée.** media3 estime la position d'un
-AudioTrack fraîchement (re)démarré sur une première horodate qu'il ne
-rafraîchit que 10 s plus tard (puis lisse 1 s). Sur une sortie Bluetooth,
-cette première estimation est en avance d'environ la latence du casque :
-journal 11, une queue « alignée à −3 ms » juste après son seek se lisait à
-+356 ms treize secondes plus tard sans que rien n'ait bougé — et c'est la
-lecture tardive qui est juste. Toute lecture faite moins de
-`TAIL_SETTLE_MS` (12 s) après le dernier seek ou changement de vitesse de la
-queue est donc **précoce** : on lui ajoute le **biais de lecture** appris
-(`tailReadBiasMs`, par sortie Bluetooth / autre, persisté). Avant cette
-correction, chaque raccord « aligné » sur Bluetooth laissait la queue
-physiquement ~340 ms derrière le direct : le petit accroc entendu à
-chaque transition.
+### 2.4 L'échange des platines, et ses garde-fous
 
-Procédure : seek compensé de la latence d'amorçage (`tailStartupLagWarmMs`),
-attente du premier son, résidu précoce ; attente de 12 s, résidu
-**stabilisé** (le vrai) — l'écart entre les deux est le biais appris, et la
-latence d'amorçage s'apprend sur le vrai ; puis **une** correction : seek de
-recalage compensé au-delà de `RESEEK_TOLERANCE_MS` (60 ms, dispersion
-±40 ms), sinon glissement de vitesse ±8 % au-delà de `SEAM_TOLERANCE_MS`
-(12 ms, précis à quelques ms ; la queue est en vitesse logicielle, la
-correction sort après le tampon) ; puis nouvelle stabilisation si le fondu
-n'est pas déjà là, sinon lecture précoce corrigée (« estimé »). Après un
-recalage stabilisé, il reste souvent quelques dizaines de ms (journal 12 :
-107, 19 ms) : un **glissement fin en aveugle** les corrige — précis quand
-la mesure est juste, et sa correction sort du tampon avant le fondu — et le
-résultat est *estimé* (~90 % corrigé) ; à la bascule, cette estimation fait
-foi tant que la lecture précoce ne la contredit pas de plus de
-`ESTIMATE_TRUST_MS` (300 ms). Journal : `queue pré-alignée : résidu A -> B
-ms (N recalage(s), M glissement(s), biais X ms[, estimé])`.
-
-Les **latences d'amorçage** (chaud/froid) et le biais sont appris **par
-sortie** (Bluetooth / autre) : un casque Bluetooth amorce en ~450-500 ms,
-le haut-parleur en ~40-120 ms — un estimateur unique se réapprenait à
-chaque changement de route, deux ou trois raccords faux à chaque fois.
-
-À l'heure du fondu, la queue pré-alignée est prélevée telle quelle (pas de
-seek — il la désalignerait) : **vérification** (lecture stabilisée si sa
-dernière manœuvre date de plus de 12 s, sinon corrigée du biais ; un seul
-seek de recalage, et seulement si elle a dérivé au-delà de
-`MAX_TAIL_DRIFT_MS`) puis bascule. Le fondu garde ainsi **toute sa fenêtre** ; avant,
-l'alignement se faisait à l'heure du fondu avec 3 s de budget pris sur le
-fondu lui-même. Un geste (suivant/précédent/seek) peut réutiliser la queue
-pré-alignée s'il vise le même morceau.
-
-Une queue pré-armée pour un *autre* morceau, ou congédiée par une pause ou
-un geste, est libérée proprement (jamais d'instance ExoPlayer orpheline) ;
-le pré-armement se refait de lui-même si la position est encore dans la
-fenêtre.
-
-### 2.4 La bascule et l'alignement (« raccord »)
-
-Quand aucune queue pré-alignée n'est disponible (première transition après
-une reprise, geste sur un autre morceau…), la procédure complète se
-déroule à l'heure du fondu, avec budget :
-
-1. la queue, muette, est lancée à la position du principal **plus** la
-   latence d'amorçage (`tailStartupLagMs` à froid, `…WarmMs` à chaud — deux
-   estimateurs persistés, affinés à chaque fondu) ;
-2. on attend qu'elle **avance vraiment** (1,5 s maximum, sinon bascule
-   sèche) ;
-3. **résidu** direct − queue (médiane de 5 lectures espacées de 10 ms :
-   positif = un bout rejouerait, négatif = un bout serait élidé), lecture
-   précoce **corrigée du biais** appris (§2.3) — ici on n'a pas le temps
-   d'attendre la stabilisation ;
-4. au-delà de `RESEEK_TOLERANCE_MS` (60 ms) : **seek de recalage
-   compensé** (position courante + résidu + latence d'amorçage à chaud),
-   jusqu'à 2 passes (1 sur un geste), arrêt dès qu'une passe n'améliore
-   plus rien — la dispersion d'un seek compensé (±40 ms environ) est plus
-   petite que 60 ms, en deçà un seek de plus ne ferait que rejouer aux
-   dés. **Plus de glissements de vitesse à l'heure du fondu** : en
-   logiciel, leur effet n'arriverait qu'après ~2 s, en plein fondu ;
-5. budget dur : 3 s (1,2 s sur une queue pré-alignée) ;
-6. résidu final > `MAX_TAIL_DRIFT_MS` (150 ms) : **bascule sèche** ;
-7. sinon **pont de bascule** en tuilage equal-power, **proportionnel au
-   résidu** : 20 ms + 3 × |résidu|, borné à 60 ms — un raccord à 0 ms n'a
-   pas besoin du floutage de phase qu'exige un accroc de 20 ms.
-
-Le journal trace chaque raccord : `raccord aligné : résidu A -> B ms
-(N recalage(s)[, pré-alignée][, geste][, estimé, biais X ms])`.
+- **Dernière vérification** juste avant l'échange (`confirm`) : la lecture
+  est toujours voulue et permise (ni pause, ni appel en cours), la cible
+  est toujours à sa place dans la file, et — pour l'enchaînement
+  automatique — le morceau qu'il devait quitter est toujours celui qui
+  joue. Sinon la transition est **abandonnée**.
+- **Abandon** (fichier illisible, trop lent — garde-fou de 2,5 s sur un
+  geste, 6 s sur l'automatique —, entrant qui ne démarre pas en 1,5 s,
+  transition devenue caduque) : la réserve est vidée, **la platine active
+  n'a rien vu**. Un geste a lieu quand même, directement (`quickSwitch` :
+  saut et remontée en 250 ms) ; l'enchaînement automatique laisse la
+  platine active enchaîner d'elle-même, sans blanc.
+- **Fin naturelle pendant qu'une transition attend** : automatique, elle
+  est jetée (l'enchaînement qui vient d'avoir lieu *est* son intention) ;
+  de geste, elle est appliquée tout de suite.
+- **La sortante ne peut pas entamer la suite de sa file** : le fondu est
+  borné pour finir avant la fin de son fichier (§2.5) ; si elle termine ou
+  quitte son morceau malgré tout, elle est retirée aussitôt ; et un
+  **verrou de fin de fichier** — un message ancré sur sa position de
+  lecture, exécuté par son propre fil de lecture — coupe son rendu 150 ms
+  avant la fin de son morceau, même si le fil principal prenait du retard.
+- **Pause, perte de focus, casque débranché, arrêt** : tout ce qui est en
+  vol s'arrête (`dropTransition`) — rien ne continue ni ne démarre derrière
+  une pause. Un enchaînement automatique jeté ainsi pourra être
+  redéclenché à la reprise.
+- **Focus refusé à la nouvelle platine** (cas limite) : elle est mise en
+  pause par media3, la sortante est retirée — la lecture s'arrête
+  proprement.
 
 ### 2.5 Les deux fondus et l'échange de basses
 
-- **Sortie de la queue** : cosinus (equal-power) sur `eff` ms, où `eff`
-  est le réglage plafonné par **ce qu'il reste de fichier moins 750 ms**.
-  Progression calée sur l'horloge réelle. La queue est ensuite mise au
-  silence, arrêtée, et **détruite 200 ms plus tard**.
-- **Entrée du principal** : sinus symétrique sur la même durée.
+- **Sortie** de la platine sortante : cosinus (equal-power) ; **entrée** de
+  l'active : sinus — puissance constante d'un bout à l'autre. La durée
+  effective est le réglage, **borné par ce qu'il reste de fichier au
+  sortant moins 750 ms** (250 ms quand il reste moins de 3 s) : le sortant
+  est à zéro avant la fin de son fichier. S'il ne reste pas de quoi fondre
+  (< 150 ms), **arrivée franche** : l'entrant monte en 250 ms pendant que
+  le sortant s'efface sur ce qu'il lui reste.
+- Les courbes sont **calées sur l'horloge réelle** (pas de 20 ms) : un fil
+  principal en retard saute des pas, il n'étire pas le fondu.
 - **Échange de basses** (enchaînement automatique seulement) : deux lignes
   de basse qui cohabitent dix secondes, c'est ce qui rend un mix boueux.
   Le sortant perd ses graves (−15 dB, bandes < 250 Hz) entre 25 % et 55 %
-  du fondu, l'entrant les reçoit entre 35 % et 65 % — une seule ligne de
-  basse à la fois, comme un DJ qui bascule son EQ. Réalisé avec les
-  égaliseurs système des deux lecteurs, par-dessus le réglage de
-  l'utilisateur ; les graves de l'entrant sont rendus quoi qu'il arrive,
-  même si le fondu est interrompu.
+  du fondu, l'entrant — arrivé sans — les reçoit entre 35 % et 65 % : une
+  seule ligne de basse à la fois. Réalisé avec les égaliseurs des deux
+  platines, par-dessus le réglage de l'utilisateur ; les graves sont rendus
+  quoi qu'il arrive, même si le fondu est interrompu. Tant que le fondu
+  croisé est activé, les égaliseurs restent **en service même à plat** :
+  aucun effet n'est mis en service ou hors service sur une platine qui
+  s'entend.
 
-Le volume final du principal = normalisation × facteur de sommeil × gain de
-fondu (`applyVolume`). Les fondus s'appliquent **sur la sortie**, pas dans
-le tampon : aucune latence ajoutée par les 2 s de tampon.
+Le volume de la platine active = normalisation × facteur de sommeil × gain
+de fondu (`applyVolume`) ; la sortante garde le niveau qu'elle avait à
+l'échange, multiplié par son propre fondu. Les fondus s'appliquent **sur la
+sortie**, pas dans le tampon : aucune latence ajoutée par les 2 s de tampon.
 
 ### 2.6 Les gestes : suivant, précédent, déplacement
 
-Tous passent par le **même mécanisme** de queue (`handOffTail`, drapeau
-`fromGesture`), avec des **durées courtes** — sur « suivant », l'utilisateur
-attend le morceau demandé ; sur un déplacement, deux passages du même
-morceau superposés dix secondes sonnaient faux :
+Tous passent par le **même mécanisme** (`DeckEngine.request`), avec des
+**durées courtes** — sur « suivant », l'utilisateur attend le morceau
+demandé ; sur un déplacement, deux passages du même morceau superposés dix
+secondes sonnaient faux :
 
 | Geste | Fondu | Comportement |
 |---|---|---|
 | **Suivant** | 2,5 s au plus (borné par le réglage) | vers l'index suivant (cible **absolue** arrêtée à l'appui). En bout de file sans répétition : « Fin de la file d'attente ». |
 | **Précédent** | 2,5 s au plus | > 3 s dans le morceau : retour à son début ; sinon morceau précédent. |
-| **Double appui** (suivant ou précédent, < 3 s) | **aucun** | **coupe** : la transition en cours est achevée net (queue coupée, morceau demandé seul) ; rien en cours : saut direct sans fondu. L'appui de coupe remet le compteur à zéro (suivant, coupe, suivant, coupe… pour avancer vite). Journal : `coupe franche (double appui)`. |
-| **Barre de progression** | 1,5 s au plus | à la lecture : « on se déplace en musique » ; **à l'arrêt : seek direct silencieux**. |
-| **Choix dans la file** | — | saut direct, sans fondu ; purge tout ce qui attendait. |
-| **Deux gestes rapprochés** | | le premier est **appliqué** avant le second (deux « suivant » = deux morceaux). Une bascule *automatique* en attente est au contraire **jetée** par un geste. |
-| **Fin naturelle pendant qu'une bascule attend** | | bascule automatique : jetée ; bascule de geste : appliquée tout de suite. |
+| **Double appui** (suivant ou précédent, < 3 s) | **aucun** | **coupe** : la transition en cours est achevée net (sortant coupé, morceau demandé seul) ; rien en cours : saut direct sans fondu. L'appui de coupe remet le compteur à zéro. Journal : `coupe franche (double appui)`. |
+| **Barre de progression** | 1,5 s au plus | à la lecture : l'endroit visé démarre sur l'autre platine et croise le passage qu'on quitte ; **à l'arrêt : seek direct silencieux**. |
+| **Choix dans la file** (appli ou session média) | — | saut direct, sans fondu ; purge tout ce qui attendait. |
+| **Deux gestes rapprochés** | | le premier est **appliqué** avant le second (deux « suivant » = deux morceaux). Une transition *automatique* en attente est au contraire **jetée** par un geste. |
+| **Geste pendant un fondu** | | le sortant du fondu en cours **s'efface en 150 ms** (sa platine est la réserve : elle doit se taire avant de resservir), puis la nouvelle transition part. |
 
-Une queue congédiée par un geste **s'efface en 150 ms** avant d'être
-arrêtée (elle était coupée net auparavant). Sans queue possible (fichier
-trop lent, erreur, fondu désactivé, lecture à l'arrêt) : **`quickSwitch`** —
-saut immédiat et remontée en 250 ms depuis le silence. Fenêtre d'attente
-sur un geste : `GESTURE_WATCHDOG_MS` = 2,5 s.
+Sans fondu possible (fichier trop lent, erreur, fondu désactivé, lecture à
+l'arrêt, bout de file) : **`quickSwitch`** — saut immédiat et remontée en
+250 ms depuis le silence ; un sortant encore audible finit de s'effacer, il
+n'est pas coupé.
+
+Remanier la file (retirer, déplacer, « lire ensuite », aléatoire,
+répétition) règle d'abord ce qui visait l'ancienne file (`prepareQueueEdit`) :
+un geste en attente est appliqué, un enchaînement automatique sera
+redéclenché sur la file remaniée. Un fondu **déjà en cours** n'est pas
+concerné : la platine sortante ne dépend plus de la file.
 
 ### 2.7 Micro-fondu de pause / reprise
 
 Pause : le gain descend en ~120 ms avant `pause()` — couper net fait un
-clic. Reprise : montée en 150 ms. En DJ : rampe du volume de l'AudioTrack,
-80 ms avant la pause, 120 ms après la reprise (§3.11).
+clic ; si un fondu est en vol, **les deux platines** descendent, et la
+sortante est retirée. Reprise : montée en 150 ms. En DJ : rampe du volume
+de l'AudioTrack, 80 ms avant la pause, 120 ms après la reprise (§3.11).
 
 ### 2.8 Cas particuliers
 
 - **Répétition du morceau** (`REPEAT_MODE_ONE`) : la fin du morceau fond
-  *dans son propre début*.
+  *dans son propre début* (la réserve charge le même élément, depuis 0).
 - **Sauter les intros parlées** : items rognés (`ClippingConfiguration`) ;
-  la queue est construite **sur le même item rogné**, et la fin musicale
-  est exprimée dans le même repère.
+  la réserve charge **le même élément de la file**, rognage compris, et la
+  fin musicale est exprimée dans le même repère.
 - **Pré-écoute** (« meilleur passage ») : un seul item rogné, sans suivant :
   aucun fondu.
-- **Normalisation du volume** : gain par morceau appliqué au principal ; la
-  queue hérite du volume du principal au moment de la bascule.
-- **Aléatoire** : les cibles de « suivant » suivent l'ordre de lecture réel.
+- **Normalisation du volume** : gain par morceau appliqué à la platine
+  active ; la sortante garde celui qu'elle avait.
+- **Aléatoire** : l'ordre de lecture suit la platine active d'un échange à
+  l'autre ; les cibles de « suivant » suivent l'ordre de lecture réel.
+- **Cran de vitesse pendant un fondu** : il s'applique à la platine active ;
+  la sortante finit à la vitesse qu'elle avait (elle n'est jamais touchée).
+- **Mode DJ** : il n'utilise pas ce moteur. La platine active y boucle sur
+  une piste silencieuse (focus audio, session) ; les deux decks du
+  `DjMixer` sont mélangés dans **un seul flux de sortie**, à l'échantillon
+  près (§3) — il n'y a pas de second lecteur à raccorder là non plus.
 
 ---
 
@@ -581,7 +601,7 @@ les modes (en DJ via le volume maître du moteur).
 ### 5.2 Réveil musical
 
 `AlarmClock.launchNow` : la musique du réveil sort sur le **canal ALARME**
-(`USAGE_ALARM`, volume « alarme ») — lecteur principal, queue et moteur DJ.
+(`USAGE_ALARM`, volume « alarme ») — les deux platines et le moteur DJ.
 Il ne dépend pas du volume média, souvent à zéro au coucher, et traverse
 « ne pas déranger » / l'heure du coucher, qui peuvent couper le média. Rampe
 de ce volume d'un quart du maximum (jamais sous 2 crans) jusqu'au maximum
@@ -604,9 +624,10 @@ ne compte pas, journal `canal média rendu (sortie connectée : …)`), et de
 toute façon **rampe + 30 min** après le lancement. Avant, le
 canal alarme restait posé tant que le réveil n'était pas explicitement
 arrêté : une journée entière pouvait sortir du haut-parleur *et* du
-Bluetooth. Le changement en cours de lecture : côté ExoPlayer, nouveaux
-attributs puis seek sur place (changer les attributs vide le tampon de ~2 s
-sans reculer le décodeur) ; côté DJ, sortie **reconstruite au bloc sur la
+Bluetooth. Le changement en cours de lecture : côté ExoPlayer, un fondu en
+vol s'arrête d'abord, puis nouveaux attributs sur les deux platines et seek
+sur place de l'active (changer les attributs vide le tampon de ~2 s sans
+reculer le décodeur) ; côté DJ, sortie **reconstruite au bloc sur la
 même session audio** (l'égaliseur suit), avec réécriture de ce que
 l'ancienne avait en tampon sans l'avoir joué (copie glissante `RING_FRAMES`,
 ~4,5 s) — ni saut, ni blanc ; muet si cela tombe pendant une pause. Le même
@@ -637,11 +658,15 @@ moteur repartira **au début de la phase** au prochain « lecture ».
 
 - `fondu déclenché (message|ticker filet), reste X ms [(fin musicale, N ms
   de silence évités)]` ;
-- `queue pré-alignée : résidu A -> B ms (N recalage(s), M glissement(s),
-  biais X ms[, estimé])` / `queue pré-armée non alignée : …` ;
-- `raccord aligné : résidu A -> B ms (N recalage(s)[, pré-alignée][, geste]
-  [, estimé, biais X ms])` / `bascule sèche : …` ;
-- `sous-alimentation audio (principal|queue) : tampon X ms, Y ms sans
+- `platine de réserve pré-armée : « titre »` ;
+- `échange des platines A → B (fin de morceau|geste) : « titre », suivi en
+  N ms` (N = temps passé à faire suivre file, focus et session) ;
+- `fondu croisé : X ms[ (réglage Y ms, borné par la fin du sortant)]
+  [, platine pré-armée][, geste]` / `arrivée franche : le sortant n'avait
+  plus de quoi fondre` ;
+- `transition sans fondu (raison) : saut direct|enchaînement direct du
+  lecteur` (fichier illisible, délai dépassé, caduque…) ;
+- `sous-alimentation audio (platine A|platine B) : tampon X ms, Y ms sans
   données` ;
 - `enchaînement en fondu (mix|DJ) : N morceau(x)/passage(s) ajoutés` ;
 - `[DJ] transition « A » → « B » : technique, fondu X ms, calée sur
@@ -677,7 +702,7 @@ moteur repartira **au début de la phase** au prochain « lecture ».
   non modifié à la demande de l'auteur ; le panneau est un outil de
   préparation plus que de jeu live.
 
-(L3 et L7 de la première version sont levées : queue effacée en douceur sur
+(L3 et L7 de la première version sont levées : sortant effacé en douceur sur
 un geste, enchaînement des mix en fondu.)
 
 ---
@@ -692,19 +717,19 @@ un geste, enchaînement des mix en fondu.)
 | A4 | Decks de seek / de saut sans réserve décodée | corrigé (même réserve, attente courte) |
 | A5 | Chemin de seek direct mort qui contournait le fondu | supprimé |
 | A6 | Répétition : réouverture sur le fil audio | documenté (L11) |
-| A7 | Journal 9 : bascule sèche à chaque fondu — la vitesse plateforme de la queue faisait diverger la position rapportée d'~1 s à chaque glissement | corrigé (queue en vitesse logicielle, recalages par seek compensé, glissements lents au pré-armement) |
-| A8 | Journal 11 : petit accroc à chaque raccord sur Bluetooth — la position de la queue lue juste après son seek est en avance de ~340 ms (première horodate media3), le raccord « aligné » ne l'était pas | corrigé (pré-armement 30 s avant, lecture stabilisée à 12 s, biais de lecture appris par sortie, §2.3) |
+| A7 | Journal 9 : bascule sèche à chaque fondu — la vitesse plateforme de la queue faisait diverger la position rapportée d'~1 s à chaque glissement | corrigé à l'époque (queue en vitesse logicielle…) ; **sans objet depuis la refonte** (§9) : plus de queue à aligner |
+| A8 | Journal 11 : petit accroc à chaque raccord sur Bluetooth — la position de la queue lue juste après son seek est en avance de ~340 ms (première horodate media3), le raccord « aligné » ne l'était pas | atténué à l'époque (biais de lecture appris) ; **supprimé à la racine par la refonte** (§9) : plus de raccord |
 
 ## 8. Améliorations issues de la seconde relecture (« fonctionnements pas optimaux »)
 
 | # | Constat | Traitement |
 |---|---|---|
-| 1 | L'alignement à l'heure du fondu mangeait la fenêtre (7 à 10 s pour un réglage de 10 s) | **alignement au pré-armement** (§2.3), vérification seule à l'heure du fondu |
+| 1 | L'alignement à l'heure du fondu mangeait la fenêtre (7 à 10 s pour un réglage de 10 s) | alignement au pré-armement, puis **plus d'alignement du tout** (§9) : le pré-armement ne fait plus qu'ouvrir le fichier (§2.3) |
 | 2 | Deux morceaux à pleine bande dix secondes (mix boueux) | **échange de basses** par égaliseurs (§2.5) |
 | 3 | Fondu aveugle au contenu (silence encodé de fin) | **fin musicale** mesurée à l'analyse, v4 (§2.2) |
 | 4 | Gestes aussi longs que l'automatique | 2,5 s / 1,5 s (§2.6) |
 | 5 | Pas de fondu entre deux mix | **greffe du plan suivant** sur la lecture (§4) |
-| 6 | Queue coupée net sur un geste ; EQ créé à la bascule ; pont fixe | effacement 150 ms ; EQ au pré-armement ; pont proportionnel au résidu |
+| 6 | Queue coupée net sur un geste ; EQ créé à la bascule ; pont fixe | effacement 150 ms ; un égaliseur permanent par platine ; plus de pont (§9) |
 | 7 | Durées en secondes, techniques aplaties par le plafond | **mesures** par technique (§3.5) |
 | 8 | Phrase sacrifiée quand le fondu ne rentre pas | **la phrase d'abord**, fondu adapté (§3.6) |
 | 9 | Tout l'étirement sur l'entrant | **calage partagé** (§3.4) |
@@ -716,3 +741,34 @@ un geste, enchaînement des mix en fondu.)
 | 15 | Panneau Performance retardé de 2,3 s | **non modifié** à la demande de l'auteur (L12) |
 | 16 | Seek DJ de 8 s | deux mesures (§3.8) |
 | — | Réveil muet (rapporté) | canal alarme, plancher audible, filet sonore, journal (§5.2) |
+
+## 9. Refonte du moteur de fondu ExoPlayer : deux platines qui échangent leurs rôles
+
+**Constat.** Malgré A7, A8 et les améliorations 1 et 6, des décalages
+restaient audibles à l'amorce des transitions. La cause n'était pas un
+réglage : c'était l'architecture. Confier le son *en cours* à un second
+lecteur oblige à raccorder deux lecteurs sur le même son ; toute mesure de
+position a une incertitude (latence d'amorçage, horodatage Bluetooth,
+granularité des seeks), donc tout raccord a un résidu.
+
+**Refonte.** Le son en cours ne change plus de lecteur (§2.1). L'ancienne
+mécanique est supprimée en bloc : queue de raccord et queue pré-armée,
+latences d'amorçage et biais de lecture appris, médiane de résidu, seeks de
+recalage, glissements de vitesse, pont de bascule, bascule sèche, égaliseur
+de queue, destruction différée.
+
+**Ce qui est prouvé, et comment.** `DeckEngine` est une machine à états
+pure, cadencée par une horloge injectée ; `DeckEngineTest` la fait tourner
+sur de fausses platines qui **lèvent une erreur à la moindre commande de
+chargement, de lancement ou d'arrêt reçue alors qu'elles s'entendent**.
+Tous les scénarios y passent : fondu nominal, fondu borné par la fin du
+sortant, sortant qui finit tôt, pré-armement réutilisé / remplacé / en
+échec, geste en plein fondu, demandes rapprochées, abandons (fichier
+illisible, trop lent, entrant muet, caduque), arrêt net ou doux, pause en
+plein fondu, saut direct, hôte qui arrête tout pendant l'échange, fil
+principal en retard. Ce que ces tests ne couvrent pas — le comportement
+réel de media3 et du mélangeur audio de l'appareil — repose sur des
+opérations que media3 garantit sans discontinuité : volume, ajout
+d'éléments autour de l'élément en cours, changement de gestion du focus à
+attributs constants.
+

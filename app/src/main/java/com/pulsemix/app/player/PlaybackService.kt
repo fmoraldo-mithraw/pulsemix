@@ -191,6 +191,133 @@ class PlaybackService : MediaSessionService() {
         }
     }
 
+    /**
+     * Le lecteur vu par la session média : la platine ACTIVE de
+     * [PlayerCore], habillée — next/previous/seek routés vers PlayerCore,
+     * progression réelle en mode DJ. Une instance par platine : la session
+     * en change à chaque échange des rôles (voir [followActiveDeck]).
+     */
+    private class SessionPlayer(player: Player) : ForwardingPlayer(player) {
+        // En DJ, ExoPlayer boucle sur une piste silencieuse minuscule :
+        // la barre de progression de la notification affichait 0:00-0:00
+        // en frétillant. On rapporte à la place la progression réelle du
+        // passage DJ en cours (position dans le meilleur passage).
+        // Durée et position d'ÉCOUTE réelles, extrapolées en temps réel
+        // (PlayerCore.djPositionMs) : l'ancienne position, recalculée à
+        // partir d'une progression rafraîchie toutes les ~0,7 s et d'une
+        // durée qui n'était pas celle du passage joué, faisait reculer
+        // puis bondir la barre de la notification — elle tremblotait.
+        private fun djDurationMs(): Long? =
+            if (PlayerCore.mode.value == PlayerMode.DJ)
+                PlayerCore.djDurationMs().takeIf { it > 0L }
+                    ?: PlayerCore.currentTrack.value?.segmentMs?.coerceAtLeast(1L)
+            else null
+
+        private fun djPos(d: Long): Long =
+            if (PlayerCore.djDurationMs() > 0L) PlayerCore.djPositionMs()
+            else (PlayerCore.progress.value * d).toLong().coerceIn(0L, d)
+
+        override fun getDuration(): Long =
+            djDurationMs() ?: super.getDuration()
+
+        override fun getContentDuration(): Long =
+            djDurationMs() ?: super.getContentDuration()
+
+        override fun getCurrentPosition(): Long =
+            djDurationMs()?.let { djPos(it) } ?: super.getCurrentPosition()
+
+        override fun getContentPosition(): Long =
+            djDurationMs()?.let { djPos(it) } ?: super.getContentPosition()
+
+        override fun getBufferedPosition(): Long =
+            djDurationMs() ?: super.getBufferedPosition()
+
+        override fun isCurrentMediaItemSeekable(): Boolean =
+            if (PlayerCore.mode.value == PlayerMode.DJ) true
+            else super.isCurrentMediaItemSeekable()
+
+        // Barre de la notification / de l'écran verrouillé / Bluetooth :
+        // le MÊME déplacement en fondu que la barre de l'appli. Avant,
+        // le seek allait droit à ExoPlayer — saut sec, sans transition
+        // (et en DJ, il visait la piste silencieuse).
+        private fun seekInCurrent(positionMs: Long) {
+            val d = getDuration()
+            if (d <= 0L || d == androidx.media3.common.C.TIME_UNSET) return
+            PlayerCore.seekToFractionSmooth(
+                (positionMs.toDouble() / d).toFloat().coerceIn(0f, 1f)
+            )
+        }
+
+        override fun seekTo(positionMs: Long) = seekInCurrent(positionMs)
+
+        override fun seekTo(mediaItemIndex: Int, positionMs: Long) {
+            if (PlayerCore.mode.value == PlayerMode.DJ ||
+                mediaItemIndex == currentMediaItemIndex
+            ) seekInCurrent(positionMs)
+            // Autre morceau de la file (liste de la voiture, du système) :
+            // par PlayerCore, qui purge d'abord toute transition en vol
+            else PlayerCore.seekFromSession(mediaItemIndex, positionMs)
+        }
+
+        override fun play() {
+            if (!PlayerCore.resumeFromSession()) super.play()
+        }
+
+        override fun seekToNext() {
+            PlayerCore.next()
+        }
+
+        override fun seekToNextMediaItem() {
+            PlayerCore.next()
+        }
+
+        override fun seekToPrevious() {
+            PlayerCore.previous()
+        }
+
+        override fun seekToPreviousMediaItem() {
+            PlayerCore.previous()
+        }
+
+        override fun getAvailableCommands(): Player.Commands =
+            super.getAvailableCommands().buildUpon()
+                .addAll(
+                    Player.COMMAND_SEEK_TO_NEXT,
+                    Player.COMMAND_SEEK_TO_PREVIOUS,
+                    Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM,
+                    Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM,
+                    Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM
+                )
+                .build()
+
+        override fun isCommandAvailable(command: Int): Boolean =
+            getAvailableCommands().contains(command)
+    }
+
+    /**
+     * La platine active de [PlayerCore] vient de changer (fondu croisé :
+     * les deux platines ont échangé leurs rôles). La session média et la
+     * notification suivent : commandes Bluetooth, écran verrouillé et
+     * voiture pilotent désormais la nouvelle platine — celle qui porte la
+     * file et le morceau qui arrive.
+     */
+    private fun followActiveDeck(
+        old: androidx.media3.exoplayer.ExoPlayer,
+        new: androidx.media3.exoplayer.ExoPlayer
+    ) {
+        try {
+            old.removeListener(notifListener)
+        } catch (_: Exception) {
+        }
+        new.addListener(notifListener)
+        try {
+            mediaSession?.setPlayer(SessionPlayer(new))
+        } catch (e: Exception) {
+            svcLog("session : changement de platine ÉCHEC — ${e::class.java.simpleName} ${e.message}")
+        }
+        updateNotification()
+    }
+
     override fun onCreate() {
         super.onCreate()
         PlayerCore.init(applicationContext)
@@ -202,100 +329,7 @@ class PlaybackService : MediaSessionService() {
                 .build()
         )
 
-        val forwarding = object : ForwardingPlayer(PlayerCore.exo) {
-            // En DJ, ExoPlayer boucle sur une piste silencieuse minuscule :
-            // la barre de progression de la notification affichait 0:00-0:00
-            // en frétillant. On rapporte à la place la progression réelle du
-            // passage DJ en cours (position dans le meilleur passage).
-            // Durée et position d'ÉCOUTE réelles, extrapolées en temps réel
-            // (PlayerCore.djPositionMs) : l'ancienne position, recalculée à
-            // partir d'une progression rafraîchie toutes les ~0,7 s et d'une
-            // durée qui n'était pas celle du passage joué, faisait reculer
-            // puis bondir la barre de la notification — elle tremblotait.
-            private fun djDurationMs(): Long? =
-                if (PlayerCore.mode.value == PlayerMode.DJ)
-                    PlayerCore.djDurationMs().takeIf { it > 0L }
-                        ?: PlayerCore.currentTrack.value?.segmentMs?.coerceAtLeast(1L)
-                else null
-
-            private fun djPos(d: Long): Long =
-                if (PlayerCore.djDurationMs() > 0L) PlayerCore.djPositionMs()
-                else (PlayerCore.progress.value * d).toLong().coerceIn(0L, d)
-
-            override fun getDuration(): Long =
-                djDurationMs() ?: super.getDuration()
-
-            override fun getContentDuration(): Long =
-                djDurationMs() ?: super.getContentDuration()
-
-            override fun getCurrentPosition(): Long =
-                djDurationMs()?.let { djPos(it) } ?: super.getCurrentPosition()
-
-            override fun getContentPosition(): Long =
-                djDurationMs()?.let { djPos(it) } ?: super.getContentPosition()
-
-            override fun getBufferedPosition(): Long =
-                djDurationMs() ?: super.getBufferedPosition()
-
-            override fun isCurrentMediaItemSeekable(): Boolean =
-                if (PlayerCore.mode.value == PlayerMode.DJ) true
-                else super.isCurrentMediaItemSeekable()
-
-            // Barre de la notification / de l'écran verrouillé / Bluetooth :
-            // le MÊME déplacement en fondu que la barre de l'appli. Avant,
-            // le seek allait droit à ExoPlayer — saut sec, sans transition
-            // (et en DJ, il visait la piste silencieuse).
-            private fun seekInCurrent(positionMs: Long) {
-                val d = getDuration()
-                if (d <= 0L || d == androidx.media3.common.C.TIME_UNSET) return
-                PlayerCore.seekToFractionSmooth(
-                    (positionMs.toDouble() / d).toFloat().coerceIn(0f, 1f)
-                )
-            }
-
-            override fun seekTo(positionMs: Long) = seekInCurrent(positionMs)
-
-            override fun seekTo(mediaItemIndex: Int, positionMs: Long) {
-                if (PlayerCore.mode.value == PlayerMode.DJ ||
-                    mediaItemIndex == currentMediaItemIndex
-                ) seekInCurrent(positionMs)
-                else super.seekTo(mediaItemIndex, positionMs)
-            }
-
-            override fun play() {
-                if (!PlayerCore.resumeFromSession()) super.play()
-            }
-
-            override fun seekToNext() {
-                PlayerCore.next()
-            }
-
-            override fun seekToNextMediaItem() {
-                PlayerCore.next()
-            }
-
-            override fun seekToPrevious() {
-                PlayerCore.previous()
-            }
-
-            override fun seekToPreviousMediaItem() {
-                PlayerCore.previous()
-            }
-
-            override fun getAvailableCommands(): Player.Commands =
-                super.getAvailableCommands().buildUpon()
-                    .addAll(
-                        Player.COMMAND_SEEK_TO_NEXT,
-                        Player.COMMAND_SEEK_TO_PREVIOUS,
-                        Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM,
-                        Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM,
-                        Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM
-                    )
-                    .build()
-
-            override fun isCommandAvailable(command: Int): Boolean =
-                getAvailableCommands().contains(command)
-        }
+        val forwarding = SessionPlayer(PlayerCore.exo)
 
         val si = PendingIntent.getActivity(
             this, 0,
@@ -324,6 +358,7 @@ class PlaybackService : MediaSessionService() {
         } catch (_: Exception) {
         }
         PlayerCore.exo.addListener(notifListener)
+        PlayerCore.onActiveDeckChanged = ::followActiveDeck
         updateNotification()
     }
 
@@ -364,6 +399,7 @@ class PlaybackService : MediaSessionService() {
     }
 
     override fun onDestroy() {
+        PlayerCore.onActiveDeckChanged = null
         try {
             PlayerCore.exo.removeListener(notifListener)
         } catch (_: Exception) {
