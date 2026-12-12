@@ -55,6 +55,13 @@ android {
     buildFeatures {
         compose = true
     }
+    testOptions {
+        unitTests {
+            // Banc d'essai du lecteur (Robolectric) : le vrai ExoPlayer a
+            // besoin du manifeste et des ressources de l'appli.
+            isIncludeAndroidResources = true
+        }
+    }
     packaging {
         jniLibs {
             // Requis par youtubedl-android : ses binaires (python, ffmpeg)
@@ -102,6 +109,11 @@ dependencies {
     // org.json réel pour la JVM : les stubs d'android.jar lèvent à l'appel,
     // or le round-trip de PlaybackState (PlaybackStateStoreTest) en a besoin
     testImplementation("org.json:json:20231013")
+    // Banc d'essai des transitions : le VRAI ExoPlayer (les deux platines de
+    // PlayerCore) tourne en JVM, sur une sortie audio simulée en temps réel
+    // (voir player/bench). C'est le seul test qui voit ce que les fausses
+    // platines de DeckEngineTest ne modélisent pas.
+    testImplementation("org.robolectric:robolectric:4.13")
 
     // Import depuis YouTube / SoundCloud / Bandcamp… : yt-dlp embarqué
     // (fork maintenu par le dev de Seal, publié sur Maven Central).

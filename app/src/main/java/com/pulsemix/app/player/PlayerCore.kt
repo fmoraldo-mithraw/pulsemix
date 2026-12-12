@@ -15,7 +15,6 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.PlayerMessage
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.DefaultAudioSink
-import androidx.media3.exoplayer.audio.DefaultAudioTrackBufferSizeProvider
 import com.pulsemix.app.R
 import com.pulsemix.app.data.PlaybackState
 import com.pulsemix.app.data.PlaybackStateStore
@@ -1820,7 +1819,12 @@ object PlayerCore {
             }
         }
 
-        override fun onFadeStarted(req: DeckEngine.Request, fadeMs: Long, prearmed: Boolean) {
+        override fun onFadeStarted(
+            req: DeckEngine.Request,
+            fadeMs: Long,
+            prearmed: Boolean,
+            startLagMs: Long
+        ) {
             transLog(
                 (if (fadeMs > 0L) {
                     "fondu croisé : $fadeMs ms" +
@@ -1829,7 +1833,10 @@ object PlayerCore {
                         else "")
                 } else "arrivée franche : le sortant n'avait plus de quoi fondre") +
                     (if (prearmed) ", platine pré-armée" else "") +
-                    (if (req.fromGesture) ", geste" else "")
+                    (if (req.fromGesture) ", geste" else "") +
+                    // LA mesure à surveiller : le temps que la platine de
+                    // réserve, une fois lancée, met à sortir du son.
+                    ", entrant audible en $startLagMs ms"
             )
         }
 
@@ -2084,7 +2091,10 @@ object PlayerCore {
         else d
     }
 
-    /** Tampon PCM de sortie de chaque platine (ms). */
+    /**
+     * Tampon PCM de sortie de chaque platine (ms) — sa taille RÉELLE : voir
+     * [DeckBufferSize], qui empêche media3 de la multiplier par 8.
+     */
     private const val OUTPUT_BUFFER_MS = 2_000L
 
     /** Sources du lecteur : les WMA sont décodés en natif et servis en WAV
@@ -2095,21 +2105,29 @@ object PlayerCore {
         )
 
     /**
-     * Fabrique de renderers avec un tampon audio de ~2 s, au lieu des
+     * Fabrique de renderers avec un tampon audio de 2 s, au lieu des
      * 250-750 ms par défaut de media3. Cette réserve est le temps dont
      * dispose le décodeur quand une autre appli au premier plan accapare
      * le CPU : en dessous, la musique saccadait dès que le téléphone
-     * ramait. Aucune latence ajoutée à l'usage : le volume (fondus) et
-     * la pause s'appliquent sur la SORTIE, pas sur le tampon.
+     * ramait. Le volume (fondus) et la pause s'appliquent sur la SORTIE,
+     * pas sur le tampon : ils restent immédiats.
+     *
+     * Ce tampon a un prix, qu'il faut garder petit : Android ne fait
+     * sortir AUCUN son d'une piste tant que son tampon n'a pas été rempli
+     * une première fois jusqu'en haut. Deux secondes se remplissent en
+     * deux dixièmes de seconde ; les seize secondes que media3 allouait en
+     * réalité (×8, voir [DeckBufferSize]) en demandaient une à deux — à
+     * chaque lancement, chaque saut, et pour la platine de réserve de
+     * chaque transition, qui n'arrivait plus à temps.
      *
      * Les deux platines sont construites à l'identique. La vitesse passe
      * par l'AudioTrack (setPlaybackParams) et non par le ré-échantillonneur
      * logiciel : appliquée par le mélangeur système au son DÉJÀ mis en
-     * tampon, elle prend effet en quelques dizaines de ms quelle que soit
-     * la taille du tampon — le cran de vitesse manuel reste instantané.
-     * (L'ancien moteur gardait son second lecteur en vitesse logicielle
-     * pour pouvoir MESURER sa position au milliseconde près ; plus aucune
-     * position n'est comparée entre les platines.)
+     * tampon, elle prend effet en quelques dizaines de ms — le cran de
+     * vitesse manuel reste instantané. (L'ancien moteur gardait son second
+     * lecteur en vitesse logicielle pour pouvoir MESURER sa position au
+     * milliseconde près ; plus aucune position n'est comparée entre les
+     * platines.)
      */
     private fun bigBufferRenderers(): DefaultRenderersFactory =
         object : DefaultRenderersFactory(appContext) {
@@ -2120,12 +2138,7 @@ object PlayerCore {
             ): AudioSink = DefaultAudioSink.Builder(context)
                 .setEnableFloatOutput(enableFloatOutput)
                 .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
-                .setAudioTrackBufferSizeProvider(
-                    DefaultAudioTrackBufferSizeProvider.Builder()
-                        .setMinPcmBufferDurationUs((OUTPUT_BUFFER_MS * 1_000L).toInt())
-                        .setMaxPcmBufferDurationUs((OUTPUT_BUFFER_MS * 1_000L).toInt())
-                        .build()
-                )
+                .setAudioTrackBufferSizeProvider(DeckBufferSize(OUTPUT_BUFFER_MS))
                 .build()
         }.setEnableAudioTrackPlaybackParams(true)
 

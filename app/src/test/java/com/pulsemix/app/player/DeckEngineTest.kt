@@ -137,6 +137,7 @@ class DeckEngineTest {
         val swapAt = ArrayList<Long>()
         val fades = ArrayList<Long>()
         val prearmed = ArrayList<Boolean>()
+        val startLags = ArrayList<Long>()
         val abandoned = ArrayList<Pair<DeckEngine.Request, String>>()
         val bass = arrayOf(ArrayList<Int>(), ArrayList<Int>())
         val mainGains = ArrayList<Float>()
@@ -162,9 +163,15 @@ class DeckEngineTest {
             onSwappedHook?.invoke()
         }
 
-        override fun onFadeStarted(req: DeckEngine.Request, fadeMs: Long, prearmed: Boolean) {
+        override fun onFadeStarted(
+            req: DeckEngine.Request,
+            fadeMs: Long,
+            prearmed: Boolean,
+            startLagMs: Long
+        ) {
             fades += fadeMs
             this.prearmed += prearmed
+            startLags += startLagMs
         }
 
         override fun onAbandoned(req: DeckEngine.Request, reason: String) {
@@ -526,21 +533,72 @@ class DeckEngineTest {
         r.run(2_500)
         assertTrue(r.host.abandoned.isEmpty())
         r.run(40)
-        assertEquals("délai dépassé", r.host.abandoned.single().second)
+        assertEquals(
+            "délai dépassé : le fichier ne s'est pas ouvert à temps",
+            r.host.abandoned.single().second
+        )
         assertEquals("unload", r.decks[1].calls.last())
         assertTrue(r.decks[0].calls.isEmpty())
     }
 
+    /**
+     * LA panne d'une version livrée : sur un téléphone, une platine lancée
+     * met du temps à sortir du son (sa piste de sortie doit d'abord se
+     * remplir). Le moteur abandonnait au bout de 1,5 s — plus aucun fondu.
+     * Ce temps n'est pas une erreur : le moteur attend, et le fondu a lieu.
+     */
     @Test
-    fun `entrant qui ne demarre pas - abandon`() {
+    fun `entrant long a sortir du son - le moteur attend, le fondu a lieu`() {
+        val r = Rig()
+        r.decks[1].startDelayMs = 2_000L
+        r.engine.request(r.auto()) // délai de la demande : 6 s
+        // Toute l'attente : rien n'a bougé, la platine active joue, intacte
+        r.run(2_080) {
+            assertEquals(0, r.engine.active)
+            assertEquals(1f, r.engine.mainGain, 0f)
+            assertTrue(r.decks[0].calls.isEmpty())
+            assertTrue(r.host.abandoned.isEmpty())
+        }
+        r.run(60)
+        assertEquals(listOf(0 to 1), r.host.swaps)
+        assertEquals(listOf(10_000L), r.host.fades)
+        assertEquals(listOf("load", "play"), r.decks[1].calls)
+        // Le temps de démarrage est mesuré, pour le journal
+        assertEquals(2_000f, r.host.startLags.single().toFloat(), 40f)
+        assertTrue(r.host.abandoned.isEmpty())
+    }
+
+    @Test
+    fun `geste - un entrant lent a sortir du son a quand meme son fondu`() {
+        val r = Rig()
+        r.decks[1].startDelayMs = 1_800L
+        r.engine.request(r.gesture()) // délai de la demande : 2,5 s
+        r.run(2_000)
+        assertEquals(listOf(0 to 1), r.host.swaps)
+        assertEquals(listOf(2_500L), r.host.fades)
+        assertTrue(r.host.abandoned.isEmpty())
+    }
+
+    @Test
+    fun `entrant qui ne sort jamais de son - abandon au delai de la demande, pas avant`() {
         val r = Rig()
         r.decks[1].startDelayMs = 60_000L
-        r.engine.request(r.auto()) // garde-fou large : 6 s
-        r.run(1_700)
-        assertEquals(1, r.host.abandoned.size)
+        r.engine.request(r.auto()) // délai de la demande : 6 s
+        r.run(6_000) {
+            assertTrue(r.host.abandoned.isEmpty())
+            assertEquals(0, r.engine.active)
+            assertEquals(1f, r.engine.mainGain, 0f)
+        }
+        r.run(40)
+        assertEquals(
+            "délai dépassé : l'entrant, lancé, n'a pas sorti de son",
+            r.host.abandoned.single().second
+        )
         assertEquals(listOf("load", "play", "unload"), r.decks[1].calls)
         assertTrue(r.decks[0].calls.isEmpty())
+        assertTrue(r.host.swaps.isEmpty())
         assertEquals(0, r.engine.active)
+        assertFalse(r.engine.busy)
     }
 
     @Test

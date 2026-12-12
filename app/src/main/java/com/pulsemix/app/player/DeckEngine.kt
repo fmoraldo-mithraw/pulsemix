@@ -87,8 +87,12 @@ internal class DeckEngine(
          */
         fun onSwapped(req: Request, from: Int, to: Int)
 
-        /** Le fondu part, sur [fadeMs] effectifs (0 : arrivée franche). */
-        fun onFadeStarted(req: Request, fadeMs: Long, prearmed: Boolean)
+        /**
+         * Le fondu part, sur [fadeMs] effectifs (0 : arrivée franche).
+         * [startLagMs] : temps que l'entrant, une fois lancé, a mis à
+         * sortir du son (remplissage de sa piste de sortie, latence).
+         */
+        fun onFadeStarted(req: Request, fadeMs: Long, prearmed: Boolean, startLagMs: Long)
 
         /** La transition n'aura pas lieu ([reason]) ; rien n'a été touché. */
         fun onAbandoned(req: Request, reason: String)
@@ -329,7 +333,13 @@ internal class DeckEngine(
     private fun stepPending(t: Long) {
         val p = pending ?: return
         if (t - p.startedAt > p.req.watchdogMs) {
-            abandon("délai dépassé")
+            abandon(
+                when (p.stage) {
+                    Stage.WAIT -> "délai dépassé : le fondu précédent n'était pas terminé"
+                    Stage.LOAD -> "délai dépassé : le fichier ne s'est pas ouvert à temps"
+                    Stage.START -> "délai dépassé : l'entrant, lancé, n'a pas sorti de son"
+                }
+            )
             return
         }
         if (p.stage == Stage.WAIT) {
@@ -370,8 +380,15 @@ internal class DeckEngine(
         if (p.stage == Stage.START) {
             when (d.state()) {
                 DeckState.SOUNDING -> swap(p)
-                DeckState.READY, DeckState.LOADING ->
-                    if (t - p.playAt > START_TIMEOUT_MS) abandon("l'entrant n'a pas démarré")
+                // Lancée, pas encore de son : sa piste de sortie se remplit
+                // (Android ne la fait sonner qu'une fois son tampon plein),
+                // puis vient la latence de la sortie. Ce temps appartient
+                // au téléphone, pas au moteur : on ATTEND. Rien ne presse —
+                // l'active joue toujours, intacte — et seul le délai de la
+                // demande borne l'attente. (Un délai propre à cette étape,
+                // 1,5 s, a existé : plus court que le démarrage réel d'une
+                // platine, il supprimait tous les fondus.)
+                DeckState.READY, DeckState.LOADING -> Unit
                 else -> abandon("l'entrant s'est arrêté")
             }
         }
@@ -415,16 +432,17 @@ internal class DeckEngine(
             host.needTicks()
             return
         }
+        val t = now()
         val eff = FadeMath.effectiveFadeMs(p.req.fadeMs, decks[from].remainingRealMs())
         if (eff <= 0L) {
             // Le sortant n'a plus de quoi tenir un fondu : arrivée franche,
             // pendant qu'il s'efface sur ce qu'il lui reste.
-            anim = Anim(Shape.SOLO_IN, now(), NO_TAIL_FADE_MS, 0f, 1f, false, null)
+            anim = Anim(Shape.SOLO_IN, t, NO_TAIL_FADE_MS, 0f, 1f, false, null)
         } else {
-            anim = Anim(Shape.CROSS, now(), eff, 0f, 1f, p.req.bassSwap, null)
+            anim = Anim(Shape.CROSS, t, eff, 0f, 1f, p.req.bassSwap, null)
             if (p.req.bassSwap) setBassCut(active, FadeMath.inBassCutDb(0f))
         }
-        host.onFadeStarted(p.req, eff, p.prearmed)
+        host.onFadeStarted(p.req, eff, p.prearmed, (t - p.playAt).coerceAtLeast(0L))
         host.needTicks()
     }
 
@@ -500,9 +518,6 @@ internal class DeckEngine(
     companion object {
         /** Fin rapide d'un fondu interrompu par un geste. */
         const val SETTLE_MS = 150L
-
-        /** Temps laissé à l'entrant, une fois lancé, pour sortir du son. */
-        const val START_TIMEOUT_MS = 1_500L
 
         /** Montée de l'actif quand le sortant n'a plus rien à tenir. */
         const val NO_TAIL_FADE_MS = 250L

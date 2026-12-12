@@ -107,11 +107,22 @@ platines jouent alors à niveau constant, rien n'y est urgent :
   écran verrouillé et voiture pilotent toujours la platine active.
 
 Les deux platines sont construites à l'identique : **tampon de sortie de
-~2 s** (au lieu des 250-750 ms par défaut de media3 — le temps dont dispose
+2 s** (au lieu des 250-750 ms par défaut de media3 — le temps dont dispose
 le décodeur quand une autre application accapare le CPU), vitesse appliquée
 par l'AudioTrack (`setPlaybackParams` : le cran de vitesse manuel reste
 instantané), et **un égaliseur chacune, créé une fois pour toutes** : plus
 aucun AudioEffect n'est inséré ni retiré au moment d'un fondu.
+
+**Ces 2 s sont la taille réelle de la piste de sortie, et elle doit rester
+petite** (`DeckBufferSize`, §9.1). Android ne fait sortir aucun son d'une
+piste — sa tête de lecture ne bouge pas — tant que son tampon n'a pas été
+rempli une première fois jusqu'en haut (seuil de démarrage = capacité), et
+un lecteur n'y écrit que ce qu'il décode, une dizaine de fois le temps
+réel. Le temps qu'une platine met à sortir son premier son après son
+lancement vaut donc à peu près *taille du tampon ÷ 10*, plus la latence de
+la sortie : ~0,2 s pour 2 s de tampon. Le fournisseur de taille par défaut
+de media3 multiplie la sienne par 8 dès que la vitesse passe par
+l'AudioTrack : sans `DeckBufferSize`, les « 2 s » en font seize.
 
 ### 2.2 Quand le fondu de fin de morceau se déclenche
 
@@ -159,10 +170,14 @@ rien n'ait été touché (§2.4).
 
 Dès que le reste du morceau passe sous `CROSSFADE + LEAD + 15 s`
 (`PREARM_AHEAD_MS`), le morceau suivant est **chargé sur la platine de
-réserve** (`DeckEngine.prearm`) : fichier ouvert, tampon rempli, à l'arrêt,
+réserve** (`DeckEngine.prearm`) : fichier ouvert, décodeur prêt, à l'arrêt,
 muette. Le ticker s'en charge, et un message de timeline (7,5 s avant le
-fondu) sert de filet. À l'heure du fondu il ne reste qu'à la lancer :
-l'échange a lieu en quelques dizaines de millisecondes.
+fondu) sert de filet. À l'heure du fondu il ne reste qu'à la lancer ;
+l'échange a lieu **quand elle sort réellement du son**, quelques dixièmes de
+seconde plus tard (sa piste de sortie finit de se remplir — un lecteur à
+l'arrêt ne décode qu'un petit lot par seconde — puis vient la latence de la
+sortie). Ce temps est journalisé à chaque fondu (`entrant audible en N ms`,
+§5.4) et la marge de déclenchement de 2 s l'absorbe.
 
 Le pré-armement n'est qu'une **avance** : il n'aligne rien (il n'y a rien à
 aligner) et n'est pas indispensable — sans lui, la transition ouvre le
@@ -180,12 +195,18 @@ profite de la platine pré-armée.
   est toujours à sa place dans la file, et — pour l'enchaînement
   automatique — le morceau qu'il devait quitter est toujours celui qui
   joue. Sinon la transition est **abandonnée**.
-- **Abandon** (fichier illisible, trop lent — garde-fou de 2,5 s sur un
-  geste, 6 s sur l'automatique —, entrant qui ne démarre pas en 1,5 s,
-  transition devenue caduque) : la réserve est vidée, **la platine active
-  n'a rien vu**. Un geste a lieu quand même, directement (`quickSwitch` :
-  saut et remontée en 250 ms) ; l'enchaînement automatique laisse la
-  platine active enchaîner d'elle-même, sans blanc.
+- **L'entrant lancé mais pas encore audible n'est pas une erreur** : le
+  moteur ATTEND qu'il sonne. Rien ne presse — la platine active joue
+  toujours, intacte — et seul le délai de la demande borne l'attente. (Un
+  délai propre à cette étape, 1,5 s, a existé : plus court que le démarrage
+  réel d'une platine, il supprimait tous les fondus — §9.1.)
+- **Abandon** (fichier illisible ; délai de la demande dépassé — 2,5 s sur
+  un geste, 6 s sur l'automatique —, que ce soit à l'ouverture du fichier
+  ou parce que l'entrant, lancé, n'a jamais sorti de son ; entrant qui
+  s'arrête ; transition devenue caduque) : la réserve est vidée, **la
+  platine active n'a rien vu**. Un geste a lieu quand même, directement
+  (`quickSwitch` : saut et remontée en 250 ms) ; l'enchaînement automatique
+  laisse la platine active enchaîner d'elle-même, sans blanc.
 - **Fin naturelle pendant qu'une transition attend** : automatique, elle
   est jetée (l'enchaînement qui vient d'avoir lieu *est* son intention) ;
   de geste, elle est appliquée tout de suite.
@@ -662,10 +683,17 @@ moteur repartira **au début de la phase** au prochain « lecture ».
 - `échange des platines A → B (fin de morceau|geste) : « titre », suivi en
   N ms` (N = temps passé à faire suivre file, focus et session) ;
 - `fondu croisé : X ms[ (réglage Y ms, borné par la fin du sortant)]
-  [, platine pré-armée][, geste]` / `arrivée franche : le sortant n'avait
-  plus de quoi fondre` ;
+  [, platine pré-armée][, geste], entrant audible en N ms` / `arrivée
+  franche : le sortant n'avait plus de quoi fondre…` — **N est LA mesure à
+  surveiller** : le temps que la platine de réserve, une fois lancée, a mis
+  à sortir du son (quelques dixièmes de seconde ; au-delà de ~1,2 s le
+  fondu de fin est raccourci d'autant) ;
 - `transition sans fondu (raison) : saut direct|enchaînement direct du
-  lecteur` (fichier illisible, délai dépassé, caduque…) ;
+  lecteur` — raisons : `ouverture impossible`, `délai dépassé : le fichier
+  ne s'est pas ouvert à temps`, `délai dépassé : l'entrant, lancé, n'a pas
+  sorti de son`, `délai dépassé : le fondu précédent n'était pas terminé`,
+  `l'entrant s'est arrêté`, `caduque`. **Cette ligne à chaque transition =
+  les fondus n'ont pas lieu** ;
 - `sous-alimentation audio (platine A|platine B) : tampon X ms, Y ms sans
   données` ;
 - `enchaînement en fondu (mix|DJ) : N morceau(x)/passage(s) ajoutés` ;
@@ -764,11 +792,89 @@ chargement, de lancement ou d'arrêt reçue alors qu'elles s'entendent**.
 Tous les scénarios y passent : fondu nominal, fondu borné par la fin du
 sortant, sortant qui finit tôt, pré-armement réutilisé / remplacé / en
 échec, geste en plein fondu, demandes rapprochées, abandons (fichier
-illisible, trop lent, entrant muet, caduque), arrêt net ou doux, pause en
-plein fondu, saut direct, hôte qui arrête tout pendant l'échange, fil
-principal en retard. Ce que ces tests ne couvrent pas — le comportement
-réel de media3 et du mélangeur audio de l'appareil — repose sur des
-opérations que media3 garantit sans discontinuité : volume, ajout
-d'éléments autour de l'élément en cours, changement de gestion du focus à
-attributs constants.
+illisible, trop lent, entrant lent ou muet, caduque), arrêt net ou doux,
+pause en plein fondu, saut direct, hôte qui arrête tout pendant l'échange,
+fil principal en retard. Ce que ces tests ne voient pas — media3 derrière
+les platines, et le TEMPS qu'une vraie sortie audio met à sonner — est
+l'objet du banc d'essai (§9.2).
+
+### 9.1 Première livraison : plus aucun fondu — cause et correction
+
+**Symptôme.** Avec la première version de ce moteur, plus aucune
+transition : chaque fin de morceau enchaînait à sec, chaque geste sautait
+directement. Le journal aurait montré, à chaque fois, `transition sans
+fondu (l'entrant n'a pas démarré)`.
+
+**Cause.** Deux erreurs qui se sont additionnées :
+
+1. *Le tampon de sortie des platines faisait seize secondes, pas deux.* Le
+   fournisseur de taille par défaut de media3 multiplie sa taille par la
+   vitesse maximale dès que la vitesse passe par l'AudioTrack
+   (`DefaultAudioSink.MAX_PLAYBACK_SPEED` = 8). Or une piste Android ne
+   sort aucun son avant d'avoir été remplie jusqu'à son seuil de démarrage,
+   qui vaut par défaut sa capacité entière (AudioFlinger,
+   `Track::isReady()` ; documentation d'`AudioTrack.play()` et de
+   `getStartThresholdInFrames()`), et media3 la remplit à une dizaine de
+   fois le temps réel — ordre de grandeur estimé d'après son code : les
+   décodeurs audio du système acceptent quatre trames à la fois, un tour
+   de boucle toutes les 10 ms, et un seul par seconde quand le lecteur est
+   prêt mais à l'arrêt, donc le pré-armement ne la remplit presque pas.
+   Une platine lancée mettait ainsi 1,5 à 2 s à sortir son premier son. L'ancien moteur avait ce tampon sur son lecteur
+   principal seulement (d'où, très probablement, une part des décalages
+   d'amorce qu'il compensait par des latences « apprises ») ; sa queue,
+   elle, avait un vrai tampon de 2 s. En construisant « deux platines
+   identiques », la refonte a donné les seize secondes à la platine de
+   réserve.
+2. *Le moteur renonçait au bout de 1,5 s* si l'entrant, lancé, ne sonnait
+   pas encore — moins que le temps réel de démarrage d'une platine.
+
+**Correction.** (1) `DeckBufferSize` : la piste de sortie fait 2 s de PCM,
+exactement, quelle que soit la vitesse maximale annoncée — premier son en
+~0,2 s (lancement d'un morceau et sauts directs compris : eux aussi
+attendaient près de deux secondes). (2) `DeckEngine` n'a plus de délai de
+démarrage : il attend que l'entrant sonne, borné par le seul délai de la
+demande (§2.4). (3) Le journal donne le temps de démarrage mesuré à chaque
+fondu (§5.4).
+
+**Arbitrage.** La réserve anti-saccades de la platine active passe de
+seize secondes (accidentelles) aux deux secondes voulues depuis l'origine —
+huit fois le minimum par défaut de media3. Si des sous-alimentations
+réapparaissaient (`sous-alimentation audio (platine …)` au journal),
+`OUTPUT_BUFFER_MS` peut être relevé : chaque seconde de tampon coûte
+environ un dixième de seconde au démarrage d'une platine.
+
+### 9.2 Le banc d'essai : le vrai lecteur, sur une sortie qui se comporte comme un téléphone
+
+`TransitionBenchTest` (tests JVM, Robolectric) fait tourner le **vrai**
+`PlayerCore` — ses deux platines ExoPlayer, son moteur, ses déclencheurs,
+et le vrai `PlaybackService` dans un scénario — en temps réel, sur des
+fichiers WAV générés et une sortie audio simulée (`RealTimeAudioTrack`).
+Il vérifie ce qu'on entend : pendant un fondu, **deux sorties sonnent en
+même temps**, assez longtemps, et le bon morceau est en cours à la fin.
+
+La sortie simulée reproduit ce qui a manqué à la première livraison :
+capacité **réellement demandée** par le lecteur, **seuil de démarrage**
+(aucun son avant le premier remplissage complet, à chaque lancement),
+**débit du décodeur** (un lot de son par tour de boucle du lecteur),
+**latence de sortie**. Trois profils : téléphone ordinaire (×10 le temps
+réel, 60 ms), téléphone lent en Bluetooth (×5, 300 ms), sortie très lente
+(1,5 s avant le premier son). Sur le code de la première livraison, tous
+les scénarios échouaient (quinze sur quinze ; le seizième a été ajouté
+ensuite) avec la ligne de journal ci-dessus (tampon mesuré : 16 000 ms ;
+premier son après 1,8 s) ; ils passent avec la correction (entrant audible
+en 0,26 à 0,33 s sur le profil ordinaire, 0,7 à 0,8 s sur le profil lent).
+
+Les seize scénarios : fin de morceau, deux fins de suite, suivant,
+précédent, déplacement, service média, pause puis reprise, aléatoire,
+répétition du morceau, fondu de 10 s, taille du tampon, délai du premier
+son ; sur téléphone lent en Bluetooth : fin de morceau, suivant,
+déplacement ; enfin la sortie très lente, où le moteur doit attendre
+l'entrant au lieu de renoncer.
+
+**Limites, à garder en tête.** Les profils sont des *modèles* (débit et
+latences estimés d'après le code de media3 et d'Android), pas des mesures
+d'un appareil ; le décodage réel (MP3, AAC, FLAC…), le mélangeur audio, le
+Bluetooth et les égaliseurs du téléphone ne sont pas simulés. Le banc
+prouve que la chaîne complète fonctionne sous ces hypothèses ; l'écoute sur
+l'appareil et son journal restent le juge.
 
