@@ -1,5 +1,6 @@
 # Sorties de build et caches Gradle : régénérés à chaque compilation
 .gradle/
+.kotlin/
 build/
 app/build/
 local.properties
