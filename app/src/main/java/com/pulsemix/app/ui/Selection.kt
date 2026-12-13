@@ -145,6 +145,9 @@ fun AddToPlaylistDialog(
     onDismiss: () -> Unit
 ) {
     var name by remember { mutableStateOf("") }
+    // Les sets enregistrés automatiquement (dossier) ne sont pas proposés
+    @Suppress("NAME_SHADOWING")
+    val playlists = playlists.filter { it.folder == null }
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(if (count <= 1) "Ajouter 1 morceau à…" else "Ajouter $count morceaux à…") },

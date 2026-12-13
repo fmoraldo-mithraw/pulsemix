@@ -154,9 +154,13 @@ fun AlarmsScreen(vm: PlayerViewModel, modifier: Modifier = Modifier) {
         }
     }
 
-    val sources = remember(playlists, smart) {
+    val sources = remember(playlists, smart, alarms) {
         AlarmClock.MIX_CHOICES.map { "mix:${it.first}" to it.second } +
-            playlists.map { "playlist:${it.name}" to "Playlist « ${it.name} »" } +
+            // Les sets enregistrés automatiquement (dossier) n'encombrent
+            // pas le choix — sauf celui qu'un réveil utilise déjà.
+            playlists.filter { p ->
+                p.folder == null || alarms.any { it.source == "playlist:${p.name}" }
+            }.map { "playlist:${it.name}" to "Playlist « ${it.name} »" } +
             smart.map { "smart:${it.name}" to "Intelligente « ${it.name} »" }
     }
 

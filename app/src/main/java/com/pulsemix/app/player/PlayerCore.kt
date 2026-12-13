@@ -1083,7 +1083,11 @@ object PlayerCore {
         ).format(java.util.Date(startMs))
         val name = "Set du $stamp"
         // La playlist rejoue le set tel quel : les URIs, dans l'ordre joué
-        com.pulsemix.app.data.PlaylistStore.save(name, entries.map { it.uri })
+        // …rangée dans le dossier des sets, pas dans la liste principale
+        com.pulsemix.app.data.PlaylistStore.save(
+            name, entries.map { it.uri },
+            folder = com.pulsemix.app.data.PlaylistStore.SETS_FOLDER
+        )
         // La tracklist, elle, est un fichier texte partageable
         ioScope.launch {
             val fileName = "PulseMix-set-${startMs / 1000}.txt"
@@ -1098,10 +1102,10 @@ object PlayerCore {
                     }
                 })
                 lastSetSavedMessage.value =
-                    "Set sauvegardé : playlist « $name » et tracklist $fileName."
+                    "Set sauvegardé : playlist « $name » (dossier « Sets enregistrés ») et tracklist $fileName."
             } catch (_: Exception) {
                 // La playlist, au moins, est déjà sauvegardée
-                lastSetSavedMessage.value = "Set sauvegardé : playlist « $name »."
+                lastSetSavedMessage.value = "Set sauvegardé : playlist « $name » (dossier « Sets enregistrés »)."
             }
         }
     }

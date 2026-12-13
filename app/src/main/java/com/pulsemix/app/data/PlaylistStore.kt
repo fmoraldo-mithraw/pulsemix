@@ -14,10 +14,28 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 
-data class Playlist(val name: String, val uris: List<String>)
+/** [folder] : dossier de rangement (null = liste principale). */
+data class Playlist(val name: String, val uris: List<String>, val folder: String? = null)
 
 /** Playlists nommées, persistées dans playlists.json. */
 object PlaylistStore {
+
+    /** Dossier des sets DJ enregistrés automatiquement (« Set du … ») :
+     *  rangés à part, ils n'inondent plus la liste principale. */
+    const val SETS_FOLDER = "Sets enregistrés"
+
+    private val AUTO_SET_NAME =
+        Regex("""Set du \d{2}/\d{2}/\d{4} \d{2}:\d{2}(:\d{2})?""")
+
+    /** Vrai pour un nom donné automatiquement à un set enregistré. */
+    fun isAutoSetName(name: String): Boolean = AUTO_SET_NAME.matches(name)
+
+    /** Range dans le dossier des sets les playlists au nom automatique
+     *  restées dans la liste principale (enregistrées avant le dossier). */
+    internal fun tidyAutoSets(list: List<Playlist>): List<Playlist> = list.map {
+        if (it.folder == null && isAutoSetName(it.name)) it.copy(folder = SETS_FOLDER)
+        else it
+    }
 
     private val _playlists = MutableStateFlow<List<Playlist>>(emptyList())
     val playlists: StateFlow<List<Playlist>> = _playlists
@@ -43,7 +61,8 @@ object PlaylistStore {
             val uris = ArrayList<String>()
             val ua = o.optJSONArray("uris") ?: JSONArray()
             for (j in 0 until ua.length()) uris.add(ua.getString(j))
-            list.add(Playlist(o.getString("name"), uris))
+            val folder = o.optString("folder").takeIf { it.isNotEmpty() }
+            list.add(Playlist(o.getString("name"), uris, folder))
         }
         return list
     }
@@ -68,7 +87,12 @@ object PlaylistStore {
                     val disk = parse(text)
                     // Créées avant la fin du chargement : gardées, pas écrasées
                     val early = _playlists.value
-                    _playlists.value = disk.filter { d -> early.none { it.name == d.name } } + early
+                    val merged = disk.filter { d -> early.none { it.name == d.name } } + early
+                    // Nettoyage au démarrage : les anciens « Set du … »
+                    // quittent la liste principale pour leur dossier.
+                    val tidy = tidyAutoSets(merged)
+                    _playlists.value = tidy
+                    if (tidy != merged) persist()
                 }
             } catch (_: Exception) {
             } finally {
@@ -77,10 +101,10 @@ object PlaylistStore {
         }
     }
 
-    fun save(name: String, uris: List<String>) {
+    fun save(name: String, uris: List<String>, folder: String? = null) {
         if (name.isBlank() || uris.isEmpty()) return
         _playlists.value = _playlists.value.filter { it.name != name } +
-            Playlist(name, uris)
+            Playlist(name, uris, folder)
         persist()
     }
 
@@ -93,11 +117,20 @@ object PlaylistStore {
         persist()
     }
 
-    /** Renomme une playlist (à sa place). Faux si le nom est pris. */
+    /** Renomme une playlist (à sa place). Faux si le nom est pris. Un set
+     *  enregistré qui reçoit un vrai nom sort de son dossier : le nommer,
+     *  c'est vouloir le garder parmi ses playlists. */
     fun rename(old: String, new: String): Boolean {
         val list = _playlists.value
         if (new.isBlank() || list.any { it.name == new }) return false
-        _playlists.value = list.map { if (it.name == old) it.copy(name = new) else it }
+        _playlists.value = list.map {
+            if (it.name != old) it
+            else it.copy(
+                name = new,
+                folder = if (it.folder == SETS_FOLDER && !isAutoSetName(new)) null
+                else it.folder
+            )
+        }
         persist()
         return true
     }
@@ -120,6 +153,7 @@ object PlaylistStore {
                         val o = JSONObject()
                         o.put("name", p.name)
                         o.put("uris", JSONArray(p.uris))
+                        if (p.folder != null) o.put("folder", p.folder)
                         arr.put(o)
                     }
                     // Écriture atomique : jamais de fichier à moitié écrit

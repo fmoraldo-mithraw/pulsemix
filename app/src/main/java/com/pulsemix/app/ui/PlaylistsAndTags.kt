@@ -33,6 +33,8 @@ import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.MergeType
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.Folder
+import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.Search
@@ -104,9 +106,24 @@ fun PlaylistsScreen(vm: PlayerViewModel, onBack: () -> Unit) {
     var selected by remember { mutableStateOf(setOf<String>()) }
     var confirmBatchDelete by remember { mutableStateOf(false) }
     var showMerge by remember { mutableStateOf(false) }
-    BackHandler { if (selected.isNotEmpty()) selected = emptySet() else onBack() }
     val playlists by vm.playlists.collectAsStateWithLifecycle()
-    val picked = playlists.filter { it.name in selected }
+    // Dossier « Sets enregistrés » : les sets DJ sauvegardés tout seuls
+    // sont rangés à part, la liste principale ne montre que le dossier.
+    val setsFolder = com.pulsemix.app.data.PlaylistStore.SETS_FOLDER
+    val setCount = playlists.count { it.folder == setsFolder }
+    var inSetsWanted by remember { mutableStateOf(false) }
+    // Dossier vidé (dernier set supprimé ou renommé) : retour à la liste
+    val inSets = inSetsWanted && setCount > 0
+    val visible = playlists.filter { (it.folder == setsFolder) == inSets }
+    val goBack = {
+        when {
+            selected.isNotEmpty() -> selected = emptySet()
+            inSets -> inSetsWanted = false
+            else -> onBack()
+        }
+    }
+    BackHandler { goBack() }
+    val picked = visible.filter { it.name in selected }
     if (confirmBatchDelete) {
         ConfirmBatchDialog(
             title = if (picked.size <= 1) "Supprimer 1 playlist ?"
@@ -217,7 +234,9 @@ fun PlaylistsScreen(vm: PlayerViewModel, onBack: () -> Unit) {
     }
 
     Column(Modifier.fillMaxSize().padding(16.dp)) {
-        SubHeader("Playlists", onBack)
+        SubHeader(if (inSets) setsFolder else "Playlists") {
+            if (inSets) { selected = emptySet(); inSetsWanted = false } else onBack()
+        }
         Spacer(Modifier.height(8.dp))
         if (playlists.isEmpty()) {
             Text(
@@ -232,7 +251,9 @@ fun PlaylistsScreen(vm: PlayerViewModel, onBack: () -> Unit) {
             )
         } else {
             Text(
-                "Appuie sur une playlist pour voir ses morceaux, ▶ pour la lire ; " +
+                if (inSets) "Les sets DJ enregistrés automatiquement. Renomme " +
+                    "un set pour le garder parmi tes playlists."
+                else "Appuie sur une playlist pour voir ses morceaux, ▶ pour la lire ; " +
                     "appui long pour en sélectionner plusieurs.",
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f)
@@ -259,9 +280,9 @@ fun PlaylistsScreen(vm: PlayerViewModel, onBack: () -> Unit) {
             if (selected.isNotEmpty()) {
                 SelectionBar(
                     count = picked.size,
-                    total = playlists.size,
+                    total = visible.size,
                     onClose = { selected = emptySet() },
-                    onSelectAll = { selected = playlists.map { it.name }.toSet() },
+                    onSelectAll = { selected = visible.map { it.name }.toSet() },
                     actions = listOf(
                         SelectionAction("Lire", Icons.Rounded.PlayArrow) {
                             vm.playPlaylists(picked)
@@ -285,7 +306,45 @@ fun PlaylistsScreen(vm: PlayerViewModel, onBack: () -> Unit) {
             // weight : laisse la place à la section « Playlists
             // intelligentes » en bas, même avec une longue liste.
             LazyColumn(Modifier.weight(1f, fill = false)) {
-                items(playlists, key = { it.name }) { pl ->
+                if (!inSets && setCount > 0) {
+                    item(key = "\u0000sets-folder") {
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    selected = emptySet()
+                                    inSetsWanted = true
+                                }
+                                .padding(vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                Icons.Rounded.Folder, null,
+                                tint = MaterialTheme.colorScheme.primary
+                            )
+                            Spacer(Modifier.width(12.dp))
+                            Column(Modifier.weight(1f)) {
+                                Text(
+                                    setsFolder,
+                                    style = MaterialTheme.typography.bodyLarge
+                                )
+                                Text(
+                                    if (setCount == 1) "1 set" else "$setCount sets",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                        .copy(alpha = 0.6f)
+                                )
+                            }
+                            Icon(
+                                Icons.Rounded.ChevronRight, null,
+                                tint = MaterialTheme.colorScheme.onSurface
+                                    .copy(alpha = 0.5f)
+                            )
+                        }
+                        HorizontalDivider(color = MaterialTheme.colorScheme.surfaceVariant)
+                    }
+                }
+                items(visible, key = { it.name }) { pl ->
                     val isSel = pl.name in selected
                     val selecting = selected.isNotEmpty()
                     val toggle = {
@@ -341,6 +400,8 @@ fun PlaylistsScreen(vm: PlayerViewModel, onBack: () -> Unit) {
         }
 
         // ------------------------------------------ playlists intelligentes
+        // (pas dans le dossier des sets : l'écran n'y montre que les sets)
+        if (inSets) return@Column
         Spacer(Modifier.height(12.dp))
         HorizontalDivider(color = MaterialTheme.colorScheme.surfaceVariant)
         Row(verticalAlignment = Alignment.CenterVertically) {
