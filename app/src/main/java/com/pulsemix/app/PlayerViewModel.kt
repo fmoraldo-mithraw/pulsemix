@@ -579,6 +579,10 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         )
     fun playQueueItem(index: Int) = PlayerCore.playQueueItem(index)
     fun moveQueueItem(from: Int, to: Int) = PlayerCore.moveQueueItem(from, to)
+    /** Ordre de lecture en aléatoire (rangs de la file), vide sinon. */
+    val playOrder = PlayerCore.playOrder
+    /** Déplace une ligne de la file affichée (ordre de lecture). */
+    fun moveQueueRow(from: Int, to: Int) = PlayerCore.moveQueueRow(from, to)
 
     // ------------------------------------------------------------ v1.3
     val djRecording = PlayerCore.djRecording

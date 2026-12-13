@@ -142,6 +142,14 @@ object PlayerCore {
     /** File en cours (édition type playlist). */
     val queue = MutableStateFlow<List<Track>>(emptyList())
 
+    /**
+     * Ordre de LECTURE de la file en aléatoire : les rangs de [queue] dans
+     * l'ordre où ils seront joués. Vide hors aléatoire (l'ordre de la file
+     * est alors celui de lecture). L'écran de la file s'en sert pour
+     * montrer ce qui va vraiment jouer, pas l'ordre d'origine.
+     */
+    val playOrder = MutableStateFlow<List<Int>>(emptyList())
+
     /** Enregistrement du set DJ en cours. */
     val djRecording = MutableStateFlow(false)
 
@@ -476,6 +484,8 @@ object PlayerCore {
             // La durée du morceau peut n'être connue qu'ici (TIME_UNSET
             // à l'ouverture) : les déclencheurs de timeline en dépendent.
             if (mode.value != PlayerMode.DJ) scheduleCrossfadeMessages()
+            // Ajout/retrait en aléatoire : la permutation a changé
+            refreshPlayOrder()
         }
 
         override fun onPositionDiscontinuity(
@@ -1902,6 +1912,37 @@ object PlayerCore {
         return if (k == n) order else null
     }
 
+    /** Publie l'ordre de lecture aléatoire ([playOrder]) du lecteur. */
+    private fun refreshPlayOrder() {
+        val order = if (initialized && exo.shuffleModeEnabled) shuffleOrderOf(exo) else null
+        // Lecteur et file désaccordés (platine en cours d'échange) : pas
+        // d'ordre plutôt qu'un ordre faux
+        playOrder.value =
+            if (order != null && order.size == queueTracks.size) order.toList()
+            else emptyList()
+    }
+
+    /**
+     * Déplace une LIGNE de la file telle qu'affichée : en aléatoire, c'est
+     * l'ordre de lecture qui est remanié (la file d'origine ne bouge pas) ;
+     * sinon, la file elle-même ([moveQueueItem]).
+     */
+    fun moveQueueRow(from: Int, to: Int) {
+        if (mode.value == PlayerMode.DJ) return
+        if (!initialized || !exo.shuffleModeEnabled) return moveQueueItem(from, to)
+        val order = shuffleOrderOf(exo)?.toMutableList() ?: return
+        if (from == to || from !in order.indices || to !in order.indices) return
+        prepareQueueEdit()
+        order.add(to, order.removeAt(from))
+        exo.setShuffleOrder(
+            androidx.media3.exoplayer.source.ShuffleOrder.DefaultShuffleOrder(
+                order.toIntArray(), System.currentTimeMillis()
+            )
+        )
+        updateFromExo()
+        persistState()
+    }
+
     /** Cadence du moteur de transitions pendant qu'il a du travail. */
     private const val ENGINE_TICK_MS = 20L
 
@@ -2862,6 +2903,19 @@ object PlayerCore {
             // Le « morceau suivant » change : ce qui le visait est réglé
             prepareQueueEdit()
             exo.shuffleModeEnabled = enabled
+            // L'aléatoire part du morceau en cours : sans cela il tombait
+            // au milieu de la permutation, et la file affichait comme
+            // « déjà joués » des morceaux jamais entendus.
+            if (enabled && exo.mediaItemCount > 0) {
+                val cur = exo.currentMediaItemIndex.coerceAtLeast(0)
+                val rest = (0 until exo.mediaItemCount).filter { it != cur }.shuffled()
+                exo.setShuffleOrder(
+                    androidx.media3.exoplayer.source.ShuffleOrder.DefaultShuffleOrder(
+                        (listOf(cur) + rest).toIntArray(), System.currentTimeMillis()
+                    )
+                )
+            }
+            updateFromExo()
         }
         persistState()
     }
@@ -3135,6 +3189,7 @@ object PlayerCore {
         currentTrack.value = queueTracks.getOrNull(idx)
         // Suivant selon l'ordre réel de lecture (shuffle compris)
         nextTrack.value = queueTracks.getOrNull(exo.nextMediaItemIndex)
+        refreshPlayOrder()
         if (mode.value == PlayerMode.MIX) {
             var phase = 0
             for ((i, start) in phaseStartIndices.withIndex()) {

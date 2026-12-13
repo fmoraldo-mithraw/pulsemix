@@ -936,6 +936,19 @@ fun PlayerScreen(
                     val currentIndex =
                         if (playing in queue.indices) playing
                         else queue.indexOfFirst { it.uri == track?.uri }
+                    // En aléatoire, la file se lit dans l'ordre où elle
+                    // JOUE, pas dans l'ordre d'origine : `rows` donne, ligne
+                    // par ligne, le rang réel dans la file. Un ordre d'une
+                    // autre génération que la file (flux distincts) est
+                    // ignoré.
+                    val playOrder by vm.playOrder.collectAsStateWithLifecycle()
+                    val rows = remember(queue, playOrder) {
+                        if (playOrder.size == queue.size &&
+                            playOrder.all { it in queue.indices } &&
+                            playOrder.toSet().size == queue.size
+                        ) playOrder else queue.indices.toList()
+                    }
+                    val currentRow = rows.indexOf(currentIndex)
                     val listState = rememberLazyListState()
                     // Ouvrir la file sur le morceau en cours plutôt qu'en tête :
                     // au bout d'une heure de set, il était à cinquante lignes
@@ -946,10 +959,10 @@ fun PlayerScreen(
                     // chaque changement de morceau arracherait la liste sous
                     // le doigt de qui la parcourt.
                     var positioned by remember { mutableStateOf(false) }
-                    LaunchedEffect(currentIndex) {
-                        if (!positioned && currentIndex >= 0) {
+                    LaunchedEffect(currentRow) {
+                        if (!positioned && currentRow >= 0) {
                             positioned = true
-                            listState.scrollToItem((currentIndex - 1).coerceAtLeast(0))
+                            listState.scrollToItem((currentRow - 1).coerceAtLeast(0))
                         }
                     }
                     // Clés par OCCURRENCE : l'URI seul plantait la liste dès
@@ -976,11 +989,12 @@ fun PlayerScreen(
                         // ses clés (remember(queue)) peuvent être d'une
                         // génération différente — l'index débordait
                         // (crash_log : Index 17 out of bounds for length 17).
-                        itemsIndexed(queue, key = { i, t -> queueKeys.getOrNull(i) ?: "${t.uri}#i$i" }) { i, t ->
+                        itemsIndexed(rows, key = { _, i -> queueKeys.getOrNull(i) ?: "#i$i" }) { row, i ->
+                            val t = queue.getOrNull(i) ?: return@itemsIndexed
                             val isCurrent = i == currentIndex
                             // Déjà passé : estompé, pour que l'œil trouve tout
                             // de suite où en est la lecture.
-                            val played = currentIndex >= 0 && i < currentIndex
+                            val played = currentRow >= 0 && row < currentRow
                             val qSel = i in qSelected
                             val qSelecting = qSelected.isNotEmpty()
                             val toggle = {
@@ -1004,7 +1018,7 @@ fun PlayerScreen(
                             ) {
                                 if (qSelecting) SelectionCheck(qSel) { toggle() }
                                 Text(
-                                    "${i + 1}.",
+                                    "${row + 1}.",
                                     style = MaterialTheme.typography.labelSmall,
                                     modifier = Modifier.width(28.dp),
                                     color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.5f)
@@ -1037,8 +1051,8 @@ fun PlayerScreen(
                                     // l'accumulateur remis à zéro à chaque
                                     // échange plutôt qu'un vrai survol.
                                     var dragAccum by remember { mutableFloatStateOf(0f) }
-                                    var rowIndex by remember { mutableStateOf(i) }
-                                    rowIndex = i
+                                    var rowIndex by remember { mutableStateOf(row) }
+                                    rowIndex = row
                                     Icon(
                                         Icons.Rounded.DragHandle, "Réordonner",
                                         tint = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.5f),
@@ -1059,14 +1073,14 @@ fun PlayerScreen(
                                                         while (dragAccum > step / 2 &&
                                                             rowIndex < n - 1
                                                         ) {
-                                                            vm.moveQueueItem(rowIndex, rowIndex + 1)
+                                                            vm.moveQueueRow(rowIndex, rowIndex + 1)
                                                             rowIndex++
                                                             dragAccum -= step
                                                         }
                                                         while (dragAccum < -step / 2 &&
                                                             rowIndex > 0
                                                         ) {
-                                                            vm.moveQueueItem(rowIndex, rowIndex - 1)
+                                                            vm.moveQueueRow(rowIndex, rowIndex - 1)
                                                             rowIndex--
                                                             dragAccum += step
                                                         }
