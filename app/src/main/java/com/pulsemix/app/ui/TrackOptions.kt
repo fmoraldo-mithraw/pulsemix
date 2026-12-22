@@ -35,7 +35,7 @@ import com.pulsemix.app.data.Track
 
 /**
  * Menu d'options d'un morceau (pré-écoute, jouer ensuite, mix/DJ
- * similaires, favori, exclusion, BPM, meilleur passage, tags, suppression)
+ * similaires, favori, playlist, exclusion, BPM, meilleur passage, tags, suppression)
  * et ses sous-dialogues. Partagé entre la bibliothèque et l'écran lecteur.
  * Type, épique et jaquette se règlent dans « Modifier les tags ».
  */
@@ -51,6 +51,7 @@ fun TrackOptionsDialogs(
     var segEdit by remember(track.uri) { mutableStateOf(false) }
     var delEdit by remember(track.uri) { mutableStateOf(false) }
     var manualTagEdit by remember(track.uri) { mutableStateOf(false) }
+    var addTo by remember(track.uri) { mutableStateOf(false) }
     var mashup by remember(track.uri) { mutableStateOf(false) }
 
     if (menuOpen) {
@@ -92,6 +93,9 @@ fun TrackOptionsDialogs(
                             if (track.favorite) "★ Retirer des favoris"
                             else "☆ Ajouter aux favoris"
                         )
+                    }
+                    TextButton(onClick = { addTo = true; menuOpen = false }) {
+                        Text("Ajouter à une playlist…")
                     }
                     TextButton(onClick = { vm.toggleExcluded(track); onClose() }) {
                         Text(
@@ -141,6 +145,20 @@ fun TrackOptionsDialogs(
             confirmButton = {
                 TextButton(onClick = onClose) { Text("Fermer") }
             }
+        )
+    }
+
+    // ------------------------------------------------- ajout à une playlist
+    if (addTo) {
+        val playlists by vm.playlists.collectAsStateWithLifecycle()
+        AddToPlaylistDialog(
+            count = 1,
+            playlists = playlists,
+            onPick = { name ->
+                vm.addToPlaylist(name, listOf(track))
+                onClose()
+            },
+            onDismiss = onClose
         )
     }
 

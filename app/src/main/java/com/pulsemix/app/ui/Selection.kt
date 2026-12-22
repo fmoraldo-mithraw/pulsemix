@@ -1,5 +1,6 @@
 package com.pulsemix.app.ui
 
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -152,7 +153,11 @@ fun AddToPlaylistDialog(
         onDismissRequest = onDismiss,
         title = { Text(if (count <= 1) "Ajouter 1 morceau à…" else "Ajouter $count morceaux à…") },
         text = {
-            Column {
+            // Beaucoup de playlists : sans défilement, le bas (dont
+            // « Nouvelle playlist ») était coupé
+            Column(
+                Modifier.verticalScroll(rememberScrollState())
+            ) {
                 for (p in playlists) {
                     Row(
                         Modifier.fillMaxWidth(),
