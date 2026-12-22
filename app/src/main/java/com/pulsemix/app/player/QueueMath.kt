@@ -34,4 +34,30 @@ object QueueMath {
             }.coerceIn(0, last)
         }
     }
+
+    /**
+     * Ordre de lecture aléatoire après « lire ensuite » : les morceaux
+     * programmés suivent celui en cours, tous les autres gardent leur
+     * ordre relatif — un morceau programmé juste avant passe donc derrière
+     * le nouveau, au lieu d'être rebrassé avec le reste.
+     *
+     * [oldOrder], [cur] et [removed] (occurrences retirées pour être
+     * réinsérées) sont des rangs d'AVANT la modification ; [target] est le
+     * rang d'insertion une fois les retraits faits, [count] le nombre de
+     * morceaux insérés.
+     */
+    fun playNextOrder(
+        oldOrder: List<Int>,
+        cur: Int,
+        removed: Set<Int>,
+        target: Int,
+        count: Int
+    ): List<Int> {
+        val inserted = (target until target + count).toList()
+        return oldOrder.filter { it !in removed }.flatMap { old ->
+            val kept = old - removed.count { it < old }
+            val now = if (kept >= target) kept + count else kept
+            if (old == cur) listOf(now) + inserted else listOf(now)
+        }
+    }
 }

@@ -66,4 +66,38 @@ class QueueMathTest {
         val back = QueueMath.shiftPhaseStartsForMove(once, from = 7, to = 1, queueSize = 9)
         assertEquals(starts, back)
     }
+
+    /** Joue « lire ensuite » sur une file nommée ; rend (file, ordre). */
+    private fun playNext(
+        queue: List<String>, order: List<Int>, cur: String, vararg added: String
+    ): Pair<List<String>, List<Int>> {
+        val removed = queue.indices.filter { queue[it] in added }.toSet()
+        val kept = queue.filter { it !in added }
+        val target = kept.indexOf(cur) + 1
+        val newQueue = kept.take(target) + added + kept.drop(target)
+        return newQueue to QueueMath.playNextOrder(
+            order, queue.indexOf(cur), removed, target, added.size
+        )
+    }
+
+    private fun Pair<List<String>, List<Int>>.played() = second.map { first[it] }
+
+    @Test
+    fun `lire ensuite deux fois en aleatoire - le premier passe derriere le second`() {
+        // Lecture : c (déjà joué), a (en cours), d, b
+        val one = playNext(listOf("a", "b", "c", "d"), listOf(2, 0, 3, 1), "a", "x")
+        assertEquals(listOf("c", "a", "x", "d", "b"), one.played())
+        val two = playNext(one.first, one.second, "a", "y")
+        assertEquals(listOf("c", "a", "y", "x", "d", "b"), two.played())
+    }
+
+    @Test
+    fun `lire ensuite en aleatoire - morceaux deja dans la file deplaces`() {
+        val queue = listOf("a", "b", "c", "d")
+        val one = playNext(queue, listOf(3, 2, 0, 1), "c", "b")
+        assertEquals(listOf("d", "c", "b", "a"), one.played())
+        // Le bloc remonte aussi un morceau déjà joué, placé avant ou après
+        val two = playNext(one.first, one.second, "c", "d", "a")
+        assertEquals(listOf("c", "d", "a", "b"), two.played())
+    }
 }

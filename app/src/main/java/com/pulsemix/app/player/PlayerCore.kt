@@ -2736,6 +2736,7 @@ object PlayerCore {
         crossfadedFrom = null
         val cur = exo.currentMediaItemIndex.coerceAtLeast(0)
         val existing = queueTracks.indexOfFirst { it.uri == track.uri }
+        val oldOrder = shuffleOrderBeforeEdit()
         val target: Int
         if (existing >= 0) {
             if (existing == cur) return // déjà en train de jouer
@@ -2760,24 +2761,40 @@ object PlayerCore {
                 if (s >= target) s + 1 else s
             }
         }
-        // En aléatoire, l'ordre de lecture est une permutation qui ignore
-        // les index : reconstruire un ordre qui part du morceau en cours,
-        // enchaîne sur celui qu'on vient de programmer, puis brasse le
-        // reste — sinon « jouer ensuite » atterrissait n'importe quand.
-        if (exo.shuffleModeEnabled) {
-            val cur2 = exo.currentMediaItemIndex.coerceAtLeast(0)
-            val rest = (0 until exo.mediaItemCount)
-                .filter { it != cur2 && it != target }
-                .shuffled()
-            exo.setShuffleOrder(
-                androidx.media3.exoplayer.source.ShuffleOrder.DefaultShuffleOrder(
-                    (listOf(cur2, target) + rest).toIntArray(),
-                    System.currentTimeMillis()
-                )
-            )
-        }
+        applyPlayNextOrder(
+            oldOrder, cur, if (existing >= 0) setOf(existing) else emptySet(), target, 1
+        )
         updateFromExo()
         persistState()
+    }
+
+    /** Ordre aléatoire à relever AVANT de remanier la file ; null hors aléatoire. */
+    private fun shuffleOrderBeforeEdit(): List<Int>? {
+        if (!exo.shuffleModeEnabled) return null
+        return shuffleOrderOf(exo)?.toList()?.takeIf { it.size == queueTracks.size }
+            // Ordre illisible : on en tire un neuf, morceau en cours en tête
+            ?: exo.currentMediaItemIndex.coerceAtLeast(0).let { cur ->
+                listOf(cur) + queueTracks.indices.filter { it != cur }.shuffled()
+            }
+    }
+
+    /**
+     * En aléatoire, « lire ensuite » passe juste après le morceau en cours
+     * et le RESTE garde son ordre : rebrasser le reste perdait au hasard
+     * les morceaux programmés juste avant — ils suivent désormais le
+     * dernier ajouté. Paramètres : voir [QueueMath.playNextOrder].
+     */
+    private fun applyPlayNextOrder(
+        oldOrder: List<Int>?, cur: Int, removed: Set<Int>, target: Int, count: Int
+    ) {
+        oldOrder ?: return
+        val order = QueueMath.playNextOrder(oldOrder, cur, removed, target, count)
+        if (order.size != exo.mediaItemCount) return
+        exo.setShuffleOrder(
+            androidx.media3.exoplayer.source.ShuffleOrder.DefaultShuffleOrder(
+                order.toIntArray(), System.currentTimeMillis()
+            )
+        )
     }
 
     /**
@@ -2811,8 +2828,11 @@ object PlayerCore {
         // elles reviennent dans le bloc
         val uris = block.map { it.uri }.toHashSet()
         val cur0 = exo.currentMediaItemIndex
+        val oldOrder = shuffleOrderBeforeEdit()
+        val removed = queueTracks.indices
+            .filter { it != cur0 && queueTracks[it].uri in uris }.toSet()
         for (i in queueTracks.indices.reversed()) {
-            if (i == cur0 || queueTracks[i].uri !in uris) continue
+            if (i !in removed) continue
             queueTracks = queueTracks.toMutableList().also { it.removeAt(i) }
             if (i < exo.mediaItemCount) exo.removeMediaItem(i)
             phaseStartIndices = phaseStartIndices.map { if (it > i) it - 1 else it }
@@ -2823,19 +2843,7 @@ object PlayerCore {
         queueTracks = queueTracks.toMutableList().also { it.addAll(target, block) }
         exo.addMediaItems(target, block.map { mediaItem(it) })
         phaseStartIndices = phaseStartIndices.map { s -> if (s >= target) s + n else s }
-        if (exo.shuffleModeEnabled) {
-            val cur2 = exo.currentMediaItemIndex.coerceAtLeast(0)
-            val inserted = (target until target + n).toList()
-            val rest = (0 until exo.mediaItemCount)
-                .filter { it != cur2 && it !in inserted }
-                .shuffled()
-            exo.setShuffleOrder(
-                androidx.media3.exoplayer.source.ShuffleOrder.DefaultShuffleOrder(
-                    (listOf(cur2) + inserted + rest).toIntArray(),
-                    System.currentTimeMillis()
-                )
-            )
-        }
+        applyPlayNextOrder(oldOrder, cur0, removed, target, n)
         updateFromExo()
         persistState()
     }
