@@ -100,4 +100,41 @@ class QueueMathTest {
         val two = playNext(one.first, one.second, "c", "d", "a")
         assertEquals(listOf("c", "d", "a", "b"), two.played())
     }
+
+    @Test
+    fun `aleatoire neuf - le morceau lance est toujours le premier`() {
+        for (cur in listOf(0, 1623, 1999)) {
+            val order = QueueMath.freshShuffle(2000, cur)
+            assertEquals(cur, order.first())
+            assertEquals((0 until 2000).toList(), order.sorted())
+        }
+        assertEquals(listOf(0), QueueMath.freshShuffle(1, 0))
+    }
+
+    @Test
+    fun `reprise - l'ordre aleatoire sauvegarde est rendu tel quel`() {
+        val saved = listOf(3, 0, 2, 1)
+        assertEquals(saved, QueueMath.restoreOrder(saved, listOf(0, 1, 2, 3)))
+    }
+
+    @Test
+    fun `reprise - un morceau disparu ne derange pas l'ordre des autres`() {
+        // File a b c d, lue d a c b ; b a quitté la bibliothèque
+        val order = QueueMath.restoreOrder(listOf(3, 0, 2, 1), listOf(0, 2, 3))
+        assertEquals(listOf(2, 0, 1), order)
+    }
+
+    @Test
+    fun `reprise - ordre absent ou incoherent refuse`() {
+        assertEquals(null, QueueMath.restoreOrder(emptyList(), listOf(0, 1)))
+        assertEquals(null, QueueMath.restoreOrder(listOf(0), listOf(0, 1)))
+        assertEquals(null, QueueMath.restoreOrder(listOf(0, 0), listOf(0, 1)))
+    }
+
+    @Test
+    fun `affichage - ordre de lecture s'il colle a la file, sinon la file`() {
+        assertEquals(listOf(2, 0, 1), QueueMath.displayRows(3, listOf(2, 0, 1)))
+        assertEquals(listOf(0, 1, 2), QueueMath.displayRows(3, emptyList()))
+        assertEquals(listOf(0, 1, 2), QueueMath.displayRows(3, listOf(1, 0)))
+    }
 }

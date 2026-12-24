@@ -8,6 +8,7 @@ import com.pulsemix.app.Graph
 import com.pulsemix.app.R
 import com.pulsemix.app.data.Track
 import com.pulsemix.app.player.PlayerCore
+import com.pulsemix.app.player.QueueMath
 
 /** Fournit les lignes de la file d'attente au widget [QueueWidget]. */
 class QueueWidgetService : RemoteViewsService() {
@@ -19,7 +20,10 @@ private class QueueFactory(private val context: Context) :
     RemoteViewsService.RemoteViewsFactory {
 
     private var items: List<Track> = emptyList()
-    private var currentUri: String? = null
+
+    /** Rangs réels dans la file, ligne par ligne (ordre de lecture). */
+    private var rows: List<Int> = emptyList()
+    private var currentIndex = -1
 
     override fun onCreate() {
         Graph.init(context)
@@ -27,8 +31,10 @@ private class QueueFactory(private val context: Context) :
 
     /** Appelé à chaque notifyAppWidgetViewDataChanged. */
     override fun onDataSetChanged() {
-        items = PlayerCore.queue.value
-        currentUri = PlayerCore.currentTrack.value?.uri
+        val queue = PlayerCore.queue.value
+        rows = QueueMath.displayRows(queue.size, PlayerCore.playOrder.value)
+        items = rows.map { queue[it] }
+        currentIndex = PlayerCore.currentIndex.value
     }
 
     override fun onDestroy() {
@@ -40,7 +46,8 @@ private class QueueFactory(private val context: Context) :
     override fun getViewAt(position: Int): RemoteViews {
         val v = RemoteViews(context.packageName, R.layout.widget_queue_item)
         val t = items.getOrNull(position) ?: return v
-        val isCurrent = t.uri == currentUri
+        val rank = rows.getOrNull(position) ?: return v
+        val isCurrent = rank == currentIndex
 
         v.setTextViewText(R.id.item_index, if (isCurrent) "▶" else "${position + 1}")
         v.setTextViewText(R.id.item_title, t.title)
@@ -64,7 +71,7 @@ private class QueueFactory(private val context: Context) :
         // Complète le gabarit posé par le widget : lire ce morceau
         v.setOnClickFillInIntent(
             R.id.item_root,
-            Intent().putExtra(PulseWidgets.EXTRA_INDEX, position)
+            Intent().putExtra(PulseWidgets.EXTRA_INDEX, rank)
         )
         return v
     }

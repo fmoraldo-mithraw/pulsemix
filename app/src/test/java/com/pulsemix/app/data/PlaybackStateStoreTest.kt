@@ -52,6 +52,18 @@ class PlaybackStateStoreTest {
     }
 
     @Test
+    fun `aller-retour - l'ordre aleatoire survit au redemarrage`() {
+        val state = PlaybackState(
+            mode = "NORMAL",
+            queueUris = listOf("content://a", "content://b", "content://c"),
+            currentIndex = 2,
+            shuffle = true,
+            playOrder = listOf(2, 0, 1)
+        )
+        assertEquals(state, PlaybackStateStore.decode(PlaybackStateStore.encode(state)))
+    }
+
+    @Test
     fun `texte corrompu - decode rend null plutot que de planter`() {
         assertNull(PlaybackStateStore.decode("{tronqué…"))
         assertNull(PlaybackStateStore.decode("{}")) // pas de champ mode

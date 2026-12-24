@@ -60,4 +60,38 @@ object QueueMath {
             if (old == cur) listOf(now) + inserted else listOf(now)
         }
     }
+
+    /**
+     * Ordre aléatoire tout neuf pour une file de [size] morceaux : [cur]
+     * (celui qui joue) en tête, le reste brassé. Laisser le lecteur tirer
+     * l'ordre seul plaçait [cur] n'importe où — la file annonçait « 1623e »
+     * et estompait comme « déjà joués » des morceaux jamais entendus.
+     */
+    fun freshShuffle(
+        size: Int, cur: Int, random: kotlin.random.Random = kotlin.random.Random
+    ): List<Int> = listOf(cur) + (0 until size).filter { it != cur }.shuffled(random)
+
+    /** [order] contient-il exactement une fois chaque rang de 0 à [size] - 1 ? */
+    fun isPermutation(order: List<Int>, size: Int): Boolean =
+        order.size == size && order.all { it in 0 until size } && order.toSet().size == size
+
+    /**
+     * Rangs de la file dans l'ordre où les AFFICHER : l'ordre de lecture
+     * aléatoire s'il correspond bien à la file, sinon la file telle quelle.
+     */
+    fun displayRows(size: Int, playOrder: List<Int>): List<Int> =
+        if (isPermutation(playOrder, size)) playOrder else (0 until size).toList()
+
+    /**
+     * Ordre aléatoire sauvegardé, transposé sur la file restaurée : [kept]
+     * donne, pour chaque morceau encore présent, son rang dans la file
+     * d'AVANT (des morceaux ont pu quitter la bibliothèque entre-temps).
+     * Null si l'ordre sauvegardé est absent ou ne couvre pas la file.
+     */
+    fun restoreOrder(savedOrder: List<Int>, kept: List<Int>): List<Int>? {
+        val newRank = HashMap<Int, Int>()
+        kept.forEachIndexed { now, old -> newRank[old] = now }
+        return savedOrder.mapNotNull { newRank[it] }
+            .takeIf { it.isNotEmpty() && isPermutation(it, kept.size) }
+    }
 }

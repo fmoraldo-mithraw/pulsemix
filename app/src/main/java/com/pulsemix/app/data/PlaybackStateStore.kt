@@ -19,7 +19,13 @@ data class PlaybackState(
     val currentIndex: Int = 0,
     val positionMs: Long = 0L,
     val currentPhase: Int = 0,
-    val shuffle: Boolean = false
+    val shuffle: Boolean = false,
+    /**
+     * Ordre de lecture aléatoire (rangs de [queueUris]) ; vide si la file
+     * se lit dans son ordre. Sans lui, chaque redémarrage de l'appli
+     * rebrassait la file et le morceau en cours changeait de rang.
+     */
+    val playOrder: List<Int> = emptyList()
 )
 
 /**
@@ -63,6 +69,7 @@ class PlaybackStateStore(context: Context) {
             o.put("positionMs", state.positionMs)
             o.put("phase", state.currentPhase)
             o.put("shuffle", state.shuffle)
+            if (state.playOrder.isNotEmpty()) o.put("order", JSONArray(state.playOrder))
             return o.toString()
         }
 
@@ -72,6 +79,10 @@ class PlaybackStateStore(context: Context) {
                 val queue = ArrayList<String>()
                 val queueArr = o.optJSONArray("queue") ?: JSONArray()
                 for (i in 0 until queueArr.length()) queue.add(queueArr.getString(i))
+
+                val order = ArrayList<Int>()
+                val orderArr = o.optJSONArray("order") ?: JSONArray()
+                for (i in 0 until orderArr.length()) order.add(orderArr.getInt(i))
 
                 val phaseNames = ArrayList<String>()
                 val phaseMoods = ArrayList<String>()
@@ -102,7 +113,8 @@ class PlaybackStateStore(context: Context) {
                     currentIndex = o.optInt("index", 0),
                     positionMs = o.optLong("positionMs", 0L),
                     currentPhase = o.optInt("phase", 0),
-                    shuffle = o.optBoolean("shuffle", false)
+                    shuffle = o.optBoolean("shuffle", false),
+                    playOrder = order
                 )
             } catch (_: Exception) {
                 null

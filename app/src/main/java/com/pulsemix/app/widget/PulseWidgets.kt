@@ -193,6 +193,9 @@ object PulseWidgets {
         val core = com.pulsemix.app.player.PlayerCore
         var h = core.currentTrack.value?.uri.hashCode()
         for (t in core.queue.value) h = h * 31 + t.uri.hashCode()
+        // L'ordre aléatoire et le rang en cours changent aussi la liste
+        h = h * 31 + core.playOrder.value.hashCode()
+        h = h * 31 + core.currentIndex.value
         return h
     }
 
@@ -400,8 +403,11 @@ class QueueWidget : AppWidgetProvider() {
         ids: IntArray
     ) {
         val queue = PlayerCore.queue.value
-        val current = PlayerCore.currentTrack.value?.uri
-        val pos = queue.indexOfFirst { it.uri == current }
+        // Rang dans l'ordre de LECTURE (aléatoire compris), comme l'écran
+        // de la file : le rang d'origine annonçait « 1623 » au 3e morceau.
+        val pos = com.pulsemix.app.player.QueueMath
+            .displayRows(queue.size, PlayerCore.playOrder.value)
+            .indexOf(PlayerCore.currentIndex.value)
 
         for (id in ids) {
             val views = RemoteViews(context.packageName, R.layout.widget_queue)

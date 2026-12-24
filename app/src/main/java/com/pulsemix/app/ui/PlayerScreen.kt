@@ -943,10 +943,7 @@ fun PlayerScreen(
                     // ignoré.
                     val playOrder by vm.playOrder.collectAsStateWithLifecycle()
                     val rows = remember(queue, playOrder) {
-                        if (playOrder.size == queue.size &&
-                            playOrder.all { it in queue.indices } &&
-                            playOrder.toSet().size == queue.size
-                        ) playOrder else queue.indices.toList()
+                        com.pulsemix.app.player.QueueMath.displayRows(queue.size, playOrder)
                     }
                     val currentRow = rows.indexOf(currentIndex)
                     val listState = rememberLazyListState()

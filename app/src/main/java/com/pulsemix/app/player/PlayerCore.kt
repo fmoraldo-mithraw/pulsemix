@@ -890,7 +890,10 @@ object PlayerCore {
         mode.value = PlayerMode.NORMAL
         clearPlanState()
         queueTracks = tracks
-        exo.setMediaItems(tracks.map { mediaItem(it) }, startIndex.coerceIn(0, tracks.size - 1), 0)
+        val start = startIndex.coerceIn(0, tracks.size - 1)
+        exo.setMediaItems(tracks.map { mediaItem(it) }, start, 0)
+        // Aléatoire déjà actif : le morceau lancé est le 1er de l'ordre
+        if (shuffle.value) applyShuffleOrder(QueueMath.freshShuffle(tracks.size, start))
         exo.shuffleModeEnabled = shuffle.value
         applyRepeat()
         exo.volume = 1f
@@ -1229,6 +1232,9 @@ object PlayerCore {
                 // bouton play muet.
                 if (queueTracks.isEmpty()) return
                 exo.setMediaItems(queueTracks.map { mediaItem(it) }, 0, 0)
+                if (exo.shuffleModeEnabled) {
+                    applyShuffleOrder(QueueMath.freshShuffle(queueTracks.size, 0))
+                }
             }
             // Après une erreur de lecture, ExoPlayer reste inerte tant qu'on
             // ne re-prépare pas : play/next semblaient morts.
@@ -1912,6 +1918,17 @@ object PlayerCore {
         return if (k == n) order else null
     }
 
+    /** Impose l'ordre de lecture aléatoire du lecteur ; ignoré s'il ne
+     *  couvre pas exactement sa file (ExoPlayer planterait). */
+    private fun applyShuffleOrder(order: List<Int>) {
+        if (!QueueMath.isPermutation(order, exo.mediaItemCount)) return
+        exo.setShuffleOrder(
+            androidx.media3.exoplayer.source.ShuffleOrder.DefaultShuffleOrder(
+                order.toIntArray(), System.currentTimeMillis()
+            )
+        )
+    }
+
     /** Publie l'ordre de lecture aléatoire ([playOrder]) du lecteur. */
     private fun refreshPlayOrder() {
         val order = if (initialized && exo.shuffleModeEnabled) shuffleOrderOf(exo) else null
@@ -1934,11 +1951,7 @@ object PlayerCore {
         if (from == to || from !in order.indices || to !in order.indices) return
         prepareQueueEdit()
         order.add(to, order.removeAt(from))
-        exo.setShuffleOrder(
-            androidx.media3.exoplayer.source.ShuffleOrder.DefaultShuffleOrder(
-                order.toIntArray(), System.currentTimeMillis()
-            )
-        )
+        applyShuffleOrder(order)
         updateFromExo()
         persistState()
     }
@@ -2773,9 +2786,9 @@ object PlayerCore {
         if (!exo.shuffleModeEnabled) return null
         return shuffleOrderOf(exo)?.toList()?.takeIf { it.size == queueTracks.size }
             // Ordre illisible : on en tire un neuf, morceau en cours en tête
-            ?: exo.currentMediaItemIndex.coerceAtLeast(0).let { cur ->
-                listOf(cur) + queueTracks.indices.filter { it != cur }.shuffled()
-            }
+            ?: QueueMath.freshShuffle(
+                queueTracks.size, exo.currentMediaItemIndex.coerceAtLeast(0)
+            )
     }
 
     /**
@@ -2788,13 +2801,7 @@ object PlayerCore {
         oldOrder: List<Int>?, cur: Int, removed: Set<Int>, target: Int, count: Int
     ) {
         oldOrder ?: return
-        val order = QueueMath.playNextOrder(oldOrder, cur, removed, target, count)
-        if (order.size != exo.mediaItemCount) return
-        exo.setShuffleOrder(
-            androidx.media3.exoplayer.source.ShuffleOrder.DefaultShuffleOrder(
-                order.toIntArray(), System.currentTimeMillis()
-            )
-        )
+        applyShuffleOrder(QueueMath.playNextOrder(oldOrder, cur, removed, target, count))
     }
 
     /**
@@ -2916,12 +2923,7 @@ object PlayerCore {
             // « déjà joués » des morceaux jamais entendus.
             if (enabled && exo.mediaItemCount > 0) {
                 val cur = exo.currentMediaItemIndex.coerceAtLeast(0)
-                val rest = (0 until exo.mediaItemCount).filter { it != cur }.shuffled()
-                exo.setShuffleOrder(
-                    androidx.media3.exoplayer.source.ShuffleOrder.DefaultShuffleOrder(
-                        (listOf(cur) + rest).toIntArray(), System.currentTimeMillis()
-                    )
-                )
+                applyShuffleOrder(QueueMath.freshShuffle(exo.mediaItemCount, cur))
             }
             updateFromExo()
         }
@@ -2991,7 +2993,9 @@ object PlayerCore {
                     queueUris = queueTracks.map { it.uri },
                     currentIndex = exo.currentMediaItemIndex,
                     positionMs = exo.currentPosition.coerceAtLeast(0L),
-                    shuffle = shuffle.value
+                    shuffle = shuffle.value,
+                    playOrder = if (exo.shuffleModeEnabled)
+                        shuffleOrderOf(exo)?.toList().orEmpty() else emptyList()
                 )
             }
             PlayerMode.MIX -> p?.let {
@@ -3089,17 +3093,38 @@ object PlayerCore {
         val byUri = store.tracks.value.associateBy { it.uri }
         when (saved.mode) {
             PlayerMode.NORMAL.name, PlayerMode.DOUCE.name -> {
-                val list = saved.queueUris.mapNotNull { byUri[it] }
+                // Rangs d'avant des morceaux toujours présents : ceux qui
+                // ont quitté la bibliothèque décalent tous les suivants
+                val kept = saved.queueUris.indices.filter { saved.queueUris[it] in byUri }
+                val list = kept.mapNotNull { byUri[saved.queueUris[it]] }
                 if (list.isEmpty()) return
                 mode.value = PlayerMode.valueOf(saved.mode)
                 clearPlanState()
                 queueTracks = list
                 shuffle.value = saved.shuffle
-                val idx = saved.currentIndex.coerceIn(0, list.size - 1)
+                val found = kept.indexOf(saved.currentIndex)
+                // Morceau en cours disparu : son suivant dans la file,
+                // depuis le début
+                val idx = if (found >= 0) found
+                else kept.indexOfFirst { it > saved.currentIndex }
+                    .let { if (it >= 0) it else list.size - 1 }
                 exo.setMediaItems(
-                    list.map { mediaItem(it) }, idx, saved.positionMs.coerceAtLeast(0L)
+                    list.map { mediaItem(it) }, idx,
+                    if (found >= 0) saved.positionMs.coerceAtLeast(0L) else 0L
                 )
-                exo.shuffleModeEnabled = saved.shuffle
+                // Le MÊME ordre aléatoire qu'avant la fermeture : un ordre
+                // retiré au sort plaçait le morceau en cours n'importe où
+                // (« 1623e » après trois chansons) et faisait repasser des
+                // titres déjà joués. Ancienne sauvegarde sans ordre : un
+                // neuf, qui part du morceau en cours. Douce se lance hors
+                // aléatoire : sans ordre sauvegardé, elle y reste.
+                val order = QueueMath.restoreOrder(saved.playOrder, kept)
+                val shuffled = saved.shuffle &&
+                    (order != null || saved.mode == PlayerMode.NORMAL.name)
+                if (shuffled) {
+                    applyShuffleOrder(order ?: QueueMath.freshShuffle(list.size, idx))
+                }
+                exo.shuffleModeEnabled = shuffled
                 applyRepeat()
                 exo.volume = 1f
                 exo.playWhenReady = false
