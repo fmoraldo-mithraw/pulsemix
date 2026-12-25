@@ -137,4 +137,14 @@ class QueueMathTest {
         assertEquals(listOf(0, 1, 2), QueueMath.displayRows(3, emptyList()))
         assertEquals(listOf(0, 1, 2), QueueMath.displayRows(3, listOf(1, 0)))
     }
+
+    @Test
+    fun `lancement - le morceau choisi est le n° 1, rien n'est perdu`() {
+        val list = listOf("a", "b", "c", "d")
+        assertEquals(listOf("c", "d", "a", "b"), QueueMath.startingFrom(list, 2))
+        assertEquals(listOf("d", "a", "b", "c"), QueueMath.startingFrom(list, 3))
+        assertEquals(list, QueueMath.startingFrom(list, 0))
+        assertEquals(list, QueueMath.startingFrom(list, 9))
+        assertEquals(emptyList<String>(), QueueMath.startingFrom(emptyList<String>(), 0))
+    }
 }

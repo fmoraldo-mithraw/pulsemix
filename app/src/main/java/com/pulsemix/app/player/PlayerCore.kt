@@ -874,6 +874,11 @@ object PlayerCore {
 
     // ------------------------------------------------------------ lancements
 
+    /**
+     * Lance [tracks] à partir de [startIndex] : ce morceau devient le n° 1
+     * de la file, la liste se déroule derrière lui et ce qui le précédait
+     * passe à la fin ([QueueMath.startingFrom]).
+     */
     fun playNormal(tracks: List<Track>, startIndex: Int = 0) {
         resetAutoNextForLaunch()
         // Plus de mix en cours : rien à enchaîner à la fin de cette file
@@ -889,11 +894,11 @@ object PlayerCore {
         stopDjIfNeeded()
         mode.value = PlayerMode.NORMAL
         clearPlanState()
-        queueTracks = tracks
-        val start = startIndex.coerceIn(0, tracks.size - 1)
-        exo.setMediaItems(tracks.map { mediaItem(it) }, start, 0)
+        val list = QueueMath.startingFrom(tracks, startIndex.coerceIn(0, tracks.size - 1))
+        queueTracks = list
+        exo.setMediaItems(list.map { mediaItem(it) }, 0, 0)
         // Aléatoire déjà actif : le morceau lancé est le 1er de l'ordre
-        if (shuffle.value) applyShuffleOrder(QueueMath.freshShuffle(tracks.size, start))
+        if (shuffle.value) applyShuffleOrder(QueueMath.freshShuffle(list.size, 0))
         exo.shuffleModeEnabled = shuffle.value
         applyRepeat()
         exo.volume = 1f
@@ -2924,6 +2929,15 @@ object PlayerCore {
             if (enabled && exo.mediaItemCount > 0) {
                 val cur = exo.currentMediaItemIndex.coerceAtLeast(0)
                 applyShuffleOrder(QueueMath.freshShuffle(exo.mediaItemCount, cur))
+            }
+            // Retour à l'ordre de la file : elle repart elle aussi du
+            // morceau en cours, sinon il reprenait son rang d'origine,
+            // derrière des morceaux jamais entendus.
+            val cur = exo.currentMediaItemIndex
+            val n = exo.mediaItemCount
+            if (!enabled && cur in 1 until n && n == queueTracks.size) {
+                queueTracks = QueueMath.startingFrom(queueTracks, cur)
+                exo.moveMediaItems(0, cur, n - cur)
             }
             updateFromExo()
         }

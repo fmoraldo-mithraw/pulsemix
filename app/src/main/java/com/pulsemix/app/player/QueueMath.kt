@@ -62,6 +62,16 @@ object QueueMath {
     }
 
     /**
+     * [list] déroulée à partir du rang [start], ce qui précédait étant
+     * reporté à la fin : le morceau lancé est le n° 1 de la file. Garder
+     * la liste telle quelle le numérotait à son rang dans la bibliothèque
+     * (« 694e » dès le premier titre), derrière des centaines de morceaux
+     * estompés comme « déjà joués » et jamais entendus.
+     */
+    fun <T> startingFrom(list: List<T>, start: Int): List<T> =
+        if (start !in 1 until list.size) list else list.drop(start) + list.take(start)
+
+    /**
      * Ordre aléatoire tout neuf pour une file de [size] morceaux : [cur]
      * (celui qui joue) en tête, le reste brassé. Laisser le lecteur tirer
      * l'ordre seul plaçait [cur] n'importe où — la file annonçait « 1623e »
